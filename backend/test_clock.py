@@ -480,6 +480,15 @@ class ClockAndSecurityTests(unittest.TestCase):
                 {"choices": [{"message": {"content": json.dumps(generated)}}]}
             )
 
+        ai_env_keys = (
+            "ANTIGRAVITY_API_KEY",
+            "GROQ_API_KEY",
+            "OPENAI_API_KEY",
+            "GEMINI_API_KEY",
+            "AI_CUSTOM_API_KEY",
+        )
+        saved_env = {k: os.environ.pop(k, None) for k in ai_env_keys}
+
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
             old_db = backend_app.DB_PATH
             old_force = backend_app.FORCE_SQLITE
@@ -579,6 +588,9 @@ class ClockAndSecurityTests(unittest.TestCase):
                 backend_app.AI_HTTP_POST = old_transport
                 backend_app.DB_PATH = old_db
                 backend_app.FORCE_SQLITE = old_force
+                for k, v in saved_env.items():
+                    if v is not None:
+                        os.environ[k] = v
 
     def test_ai_agent_providers_and_fenced_json_parsing(self) -> None:
         class FakeResp:

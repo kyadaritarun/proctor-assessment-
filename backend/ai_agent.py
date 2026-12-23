@@ -57,7 +57,7 @@ def resolve_ai_config(overrides: dict[str, str] | None = None) -> dict[str, obje
             "label": "Antigravity",
             "apiKey": pick("ai_key_antigravity", "ANTIGRAVITY_API_KEY"),
             "baseUrl": pick("ai_antigravity_base_url", "ANTIGRAVITY_BASE_URL"),
-            "model": pick("ai_antigravity_model", "ANTIGRAVITY_MODEL", "gemini-2.5-flash"),
+            "model": pick("ai_antigravity_model", "ANTIGRAVITY_MODEL", "gemini-3.5-flash-lite"),
         },
         "groq": {
             "label": "Groq",
@@ -75,7 +75,7 @@ def resolve_ai_config(overrides: dict[str, str] | None = None) -> dict[str, obje
             "label": "Google Gemini",
             "apiKey": pick("ai_key_gemini", "GEMINI_API_KEY"),
             "baseUrl": "https://generativelanguage.googleapis.com/v1beta",
-            "model": pick("ai_gemini_model", "GEMINI_MODEL", "gemini-2.5-flash"),
+            "model": pick("ai_gemini_model", "GEMINI_MODEL", "gemini-3.5-flash-lite"),
         },
         "custom": {
             "label": "Custom AI Endpoint",
@@ -301,22 +301,48 @@ def _call_gemini(
     user_msg: str,
     http_post: Callable[..., Any] | None = None,
 ) -> str:
-    endpoint = (
-        f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
-        f"?key={api_key}"
-    )
     headers = {"Content-Type": "application/json"}
     payload = {
         "systemInstruction": {"parts": [{"text": system_msg}]},
         "contents": [{"role": "user", "parts": [{"text": user_msg}]}],
         "generationConfig": {"temperature": 0.4, "maxOutputTokens": 8192, "responseMimeType": "application/json"},
     }
-    data = _post_json(endpoint, headers, payload, http_post=http_post)
+    candidates_models = [model]
+    for fallback_model in ("gemini-3.5-flash-lite", "gemini-flash-latest"):
+        if fallback_model not in candidates_models:
+            candidates_models.append(fallback_model)
+
+    data: dict[str, Any] | None = None
+    last_exc: Exception | None = None
+    for idx, candidate_model in enumerate(candidates_models):
+        endpoint = (
+            f"https://generativelanguage.googleapis.com/v1beta/models/{candidate_model}:generateContent"
+            f"?key={api_key}"
+        )
+        try:
+            data = _post_json(endpoint, headers, payload, http_post=http_post)
+            break
+        except httpx.HTTPStatusError as exc:
+            last_exc = exc
+            if exc.response.status_code == 404 and idx + 1 < len(candidates_models):
+                continue
+            raise
+    if data is None:
+        if last_exc is not None:
+            raise last_exc
+        raise ValueError("Gemini API failed without response.")
+
     candidates = data.get("candidates") or []
     if not candidates:
         raise ValueError("Gemini API returned no candidates.")
     parts = (candidates[0].get("content") or {}).get("parts") or []
-    text = "".join(str(part.get("text", "")) for part in parts if isinstance(part, dict))
+    text = "".join(
+        str(part.get("text", ""))
+        for part in parts
+        if isinstance(part, dict) and not part.get("thought")
+    )
+    if not text:
+        text = "".join(str(part.get("text", "")) for part in parts if isinstance(part, dict))
     if not text:
         raise ValueError("Gemini API returned empty content.")
     return text
