@@ -6,6 +6,7 @@ import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+import httpx
 from fastapi.testclient import TestClient
 
 import ai_agent
@@ -784,6 +785,96 @@ class ClockAndSecurityTests(unittest.TestCase):
                 backend_app.AI_HTTP_POST = old_transport
                 backend_app.DB_PATH = old_db
                 backend_app.FORCE_SQLITE = old_force
+
+    def test_gemini_503_retries_falls_back_and_uses_header_key(self) -> None:
+        class FakeResp:
+            def __init__(self, payload: dict) -> None:
+                self._payload = payload
+
+            def raise_for_status(self) -> None:
+                return None
+
+            def json(self) -> dict:
+                return self._payload
+
+        seen_calls: list[tuple[str, str | None]] = []
+        valid_payload = [
+            {
+                "kind": "choice",
+                "prompt": "Which HTTP status code indicates temporary upstream overload?",
+                "options": [
+                    {"id": "a", "label": "200 OK"},
+                    {"id": "b", "label": "503 Service Unavailable"},
+                ],
+                "answer": "b",
+            }
+        ]
+
+        # 1) Transient 503 on first attempt -> succeeds on retry for the primary model
+        attempts_retry = 0
+
+        def fake_retry_post(url: str, headers: dict, **_kwargs) -> FakeResp:
+            nonlocal attempts_retry
+            attempts_retry += 1
+            seen_calls.append((url, headers.get("x-goog-api-key")))
+            if attempts_retry == 1:
+                req = httpx.Request("POST", url)
+                resp = httpx.Response(503, request=req)
+                raise httpx.HTTPStatusError("Server error '503 Service Unavailable'", request=req, response=resp)
+            return FakeResp({"candidates": [{"content": {"parts": [{"text": json.dumps(valid_payload)}]}}]})
+
+        retried = ai_agent.generate_questions_with_ai(
+            skill="HTTP",
+            count=1,
+            overrides={"ai_provider": "gemini", "ai_key_gemini": "AQ.secret-gemini-key-9999", "ai_gemini_model": "gemini-3.5-flash-lite"},
+            http_post=fake_retry_post,
+        )
+        self.assertEqual(attempts_retry, 2)
+        self.assertEqual(retried["model"], "gemini-3.5-flash-lite")
+        self.assertTrue(all("?key=" not in url for url, _ in seen_calls))
+        self.assertTrue(all(hdr == "AQ.secret-gemini-key-9999" for _, hdr in seen_calls))
+
+        # 2) Persistent 503 on gemini-3.5-flash-lite -> automatic failover to gemini-flash-latest
+        fallback_urls: list[str] = []
+
+        def fake_fallback_post(url: str, **_kwargs) -> FakeResp:
+            fallback_urls.append(url)
+            if "gemini-3.5-flash-lite" in url:
+                req = httpx.Request("POST", url)
+                resp = httpx.Response(503, request=req)
+                raise httpx.HTTPStatusError("Server error '503 Service Unavailable'", request=req, response=resp)
+            return FakeResp({"candidates": [{"content": {"parts": [{"text": json.dumps(valid_payload)}]}}]})
+
+        res_fallback = ai_agent.generate_questions_with_ai(
+            skill="HTTP",
+            count=1,
+            overrides={"ai_provider": "gemini", "ai_key_gemini": "AQ.secret-gemini-key-9999", "ai_gemini_model": "gemini-3.5-flash-lite"},
+            http_post=fake_fallback_post,
+        )
+        self.assertEqual(res_fallback["provider"], "gemini")
+        self.assertEqual(res_fallback["model"], "gemini-flash-latest")
+        self.assertEqual(len(res_fallback["items"]), 1)
+        self.assertTrue(any("gemini-3.5-flash-lite" in u for u in fallback_urls))
+        self.assertTrue(any("gemini-flash-latest" in u for u in fallback_urls))
+
+    def test_ai_generation_failure_never_exposes_api_key(self) -> None:
+        secret = "AQ.TopSecretGeminiKey123456"
+
+        def always_503(url: str, **_kwargs):
+            req = httpx.Request("POST", f"{url}?key={secret}")
+            resp = httpx.Response(503, request=req)
+            raise httpx.HTTPStatusError(f"Server error '503 Service Unavailable' for url '{req.url}'", request=req, response=resp)
+
+        with self.assertRaises(RuntimeError) as ctx:
+            ai_agent.generate_questions_with_ai(
+                skill="Kubernetes",
+                count=1,
+                overrides={"ai_provider": "gemini", "ai_key_gemini": secret, "ai_gemini_model": "gemini-3.5-flash-lite"},
+                http_post=always_503,
+            )
+        msg = str(ctx.exception)
+        self.assertNotIn(secret, msg)
+        self.assertIn("503", msg)
 
 
 if __name__ == "__main__":

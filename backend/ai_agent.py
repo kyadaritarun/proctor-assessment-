@@ -9,11 +9,22 @@ from __future__ import annotations
 import json
 import os
 import re
+import time
 from typing import Any, Callable
 
 import httpx
 
 PROVIDER_IDS = ("antigravity", "groq", "openai", "gemini", "custom")
+TRANSIENT_HTTP_CODES = frozenset({429, 500, 502, 503, 504})
+GEMINI_FALLBACK_CODES = frozenset({404, 429, 500, 502, 503, 504})
+GEMINI_FALLBACK_MODELS = (
+    "gemini-flash-latest",
+    "gemini-3.8-flash",
+    "gemini-3.6-flash",
+    "gemini-flash-lite-latest",
+    "gemini-2.5-flash",
+    "gemini-3.5-flash-lite",
+)
 
 
 def _clean_json_text(raw: str) -> str:
@@ -31,6 +42,18 @@ def _mask_key(key: str) -> str:
     if len(clean) <= 8:
         return "*" * len(clean)
     return f"{clean[:4]}...{clean[-4:]}"
+
+
+def sanitize_error(err: object, secrets: tuple[str, ...] | list[str] = ()) -> str:
+    """Scrubs API keys and auth tokens from HTTP or provider error strings."""
+    text = str(err)
+    text = re.sub(r"([?&](?:key|api_key)=)[^&\s'\"\\)]+", r"\1[REDACTED]", text, flags=re.IGNORECASE)
+    text = re.sub(r"(Bearer\s+)[A-Za-z0-9._\-+/=]+", r"\1[REDACTED]", text, flags=re.IGNORECASE)
+    for raw_secret in secrets:
+        secret = (raw_secret or "").strip()
+        if len(secret) >= 6 and secret in text:
+            text = text.replace(secret, _mask_key(secret))
+    return text
 
 
 def resolve_ai_config(overrides: dict[str, str] | None = None) -> dict[str, object]:
@@ -241,20 +264,56 @@ def parse_generated_items(raw_text: str, skill: str, max_items: int) -> list[dic
     return normalized
 
 
+def _retry_sleep(attempt: int, retry_after: str | None, base_delay: float) -> None:
+    if base_delay <= 0:
+        return
+    delay = base_delay * (2**attempt)
+    if retry_after:
+        try:
+            delay = float(retry_after)
+        except ValueError:
+            pass
+    time.sleep(max(0.25, min(4.0, delay)))
+
+
 def _post_json(
     url: str,
     headers: dict[str, str],
     payload: dict[str, Any],
     http_post: Callable[..., Any] | None = None,
+    max_attempts: int = 2,
+    retry_delay: float | None = None,
 ) -> dict[str, Any]:
-    if http_post is not None:
-        resp = http_post(url, headers=headers, json=payload, timeout=45.0)
-        resp.raise_for_status()
-        return resp.json()
-    with httpx.Client(timeout=45.0) as client:
-        resp = client.post(url, headers=headers, json=payload)
-        resp.raise_for_status()
-        return resp.json()
+    delay_base = (0.0 if http_post is not None else 0.9) if retry_delay is None else retry_delay
+    attempts = max(1, max_attempts)
+    last_exc: Exception | None = None
+
+    for attempt in range(attempts):
+        try:
+            if http_post is not None:
+                resp = http_post(url, headers=headers, json=payload, timeout=60.0)
+                resp.raise_for_status()
+                return resp.json()
+            with httpx.Client(timeout=60.0) as client:
+                resp = client.post(url, headers=headers, json=payload)
+                resp.raise_for_status()
+                return resp.json()
+        except httpx.HTTPStatusError as exc:
+            last_exc = exc
+            if exc.response.status_code in TRANSIENT_HTTP_CODES and attempt + 1 < attempts:
+                _retry_sleep(attempt, exc.response.headers.get("retry-after"), delay_base)
+                continue
+            raise
+        except (httpx.TimeoutException, httpx.TransportError) as exc:
+            last_exc = exc
+            if attempt + 1 < attempts:
+                _retry_sleep(attempt, None, delay_base)
+                continue
+            raise
+
+    if last_exc is not None:
+        raise last_exc
+    raise RuntimeError("HTTP POST failed without response.")
 
 
 def _call_openai_compatible(
@@ -264,7 +323,7 @@ def _call_openai_compatible(
     system_msg: str,
     user_msg: str,
     http_post: Callable[..., Any] | None = None,
-) -> str:
+) -> tuple[str, str]:
     endpoint = base_url.rstrip("/")
     if not endpoint.endswith("/chat/completions"):
         endpoint = f"{endpoint}/chat/completions"
@@ -281,7 +340,7 @@ def _call_openai_compatible(
         "temperature": 0.4,
         "max_tokens": 8192,
     }
-    data = _post_json(endpoint, headers, payload, http_post=http_post)
+    data = _post_json(endpoint, headers, payload, http_post=http_post, max_attempts=3)
     choices = data.get("choices") or []
     if not choices:
         raise ValueError("AI provider returned no completion choices.")
@@ -291,49 +350,15 @@ def _call_openai_compatible(
         content = "".join(str(part.get("text", "")) for part in content if isinstance(part, dict))
     if not content:
         raise ValueError("AI provider returned an empty message.")
-    return str(content)
+    return str(content), model
 
 
-def _call_gemini(
-    api_key: str,
-    model: str,
-    system_msg: str,
-    user_msg: str,
-    http_post: Callable[..., Any] | None = None,
-) -> str:
-    headers = {"Content-Type": "application/json"}
-    payload = {
-        "systemInstruction": {"parts": [{"text": system_msg}]},
-        "contents": [{"role": "user", "parts": [{"text": user_msg}]}],
-        "generationConfig": {"temperature": 0.4, "maxOutputTokens": 8192, "responseMimeType": "application/json"},
-    }
-    candidates_models = [model]
-    for fallback_model in ("gemini-3.5-flash-lite", "gemini-flash-latest"):
-        if fallback_model not in candidates_models:
-            candidates_models.append(fallback_model)
-
-    data: dict[str, Any] | None = None
-    last_exc: Exception | None = None
-    for idx, candidate_model in enumerate(candidates_models):
-        endpoint = (
-            f"https://generativelanguage.googleapis.com/v1beta/models/{candidate_model}:generateContent"
-            f"?key={api_key}"
-        )
-        try:
-            data = _post_json(endpoint, headers, payload, http_post=http_post)
-            break
-        except httpx.HTTPStatusError as exc:
-            last_exc = exc
-            if exc.response.status_code == 404 and idx + 1 < len(candidates_models):
-                continue
-            raise
-    if data is None:
-        if last_exc is not None:
-            raise last_exc
-        raise ValueError("Gemini API failed without response.")
-
+def _extract_gemini_text(data: dict[str, Any]) -> str:
     candidates = data.get("candidates") or []
     if not candidates:
+        block_reason = (data.get("promptFeedback") or {}).get("blockReason")
+        if block_reason:
+            raise ValueError(f"Gemini API returned no candidates ({block_reason}).")
         raise ValueError("Gemini API returned no candidates.")
     parts = (candidates[0].get("content") or {}).get("parts") or []
     text = "".join(
@@ -348,15 +373,60 @@ def _call_gemini(
     return text
 
 
+def _call_gemini(
+    api_key: str,
+    model: str,
+    system_msg: str,
+    user_msg: str,
+    http_post: Callable[..., Any] | None = None,
+) -> tuple[str, str]:
+    headers = {
+        "Content-Type": "application/json",
+        "x-goog-api-key": api_key,
+    }
+    payload = {
+        "systemInstruction": {"parts": [{"text": system_msg}]},
+        "contents": [{"role": "user", "parts": [{"text": user_msg}]}],
+        "generationConfig": {"temperature": 0.4, "maxOutputTokens": 8192, "responseMimeType": "application/json"},
+    }
+    candidates_models: list[str] = []
+    for candidate in (model, *GEMINI_FALLBACK_MODELS):
+        clean_model = (candidate or "").strip()
+        if clean_model and clean_model not in candidates_models:
+            candidates_models.append(clean_model)
+
+    last_exc: Exception | None = None
+    for idx, candidate_model in enumerate(candidates_models):
+        endpoint = f"https://generativelanguage.googleapis.com/v1beta/models/{candidate_model}:generateContent"
+        try:
+            data = _post_json(endpoint, headers, payload, http_post=http_post, max_attempts=2)
+            return _extract_gemini_text(data), candidate_model
+        except httpx.HTTPStatusError as exc:
+            last_exc = exc
+            if exc.response.status_code in GEMINI_FALLBACK_CODES and idx + 1 < len(candidates_models):
+                continue
+            raise
+        except (httpx.TimeoutException, httpx.TransportError, ValueError, json.JSONDecodeError) as exc:
+            last_exc = exc
+            if idx + 1 < len(candidates_models):
+                continue
+            raise
+
+    if last_exc is not None:
+        raise last_exc
+    raise ValueError("Gemini API failed without response.")
+
+
 def _call_provider_once(
     pid: str,
     info: dict[str, str],
     system_msg: str,
     user_msg: str,
     http_post: Callable[..., Any] | None = None,
-) -> str:
+    model_override: str | None = None,
+) -> tuple[str, str]:
     api_key = info["apiKey"]
-    model = info["model"]
+    model = (model_override or info["model"]).strip()
     base_url = info["baseUrl"]
     if pid == "gemini" or (pid == "antigravity" and not base_url):
         return _call_gemini(api_key, model, system_msg, user_msg, http_post=http_post)
@@ -391,11 +461,12 @@ def generate_questions_with_ai(
             "or GEMINI_API_KEY in backend/.env or Admin Panel -> AI Agent."
         )
 
+    all_secrets = [providers[p]["apiKey"] for p in PROVIDER_IDS if providers[p]["apiKey"]]
     errors: list[str] = []
 
     for pid in configured_order:
         info = providers[pid]
-        model = info["model"]
+        active_model = info["model"]
         collected: list[dict[str, object]] = []
         avoid_list = list(exclude_prompts or [])
         seen_norms = {p.strip().casefold() for p in avoid_list}
@@ -408,7 +479,29 @@ def generate_questions_with_ai(
                 ask_count = min(15, remaining) if target_count > 15 else remaining
                 written_want = (2 if target_count >= 20 else 1) if (batch_idx == 0 and ask_count >= 4) else 0
                 system_msg, user_msg = _build_prompt(skill, ask_count, avoid_list, written_target=written_want)
-                raw_text = _call_provider_once(pid, info, system_msg, user_msg, http_post=http_post)
+                try:
+                    raw_text, model_used = _call_provider_once(
+                        pid, info, system_msg, user_msg, http_post=http_post, model_override=active_model
+                    )
+                    active_model = model_used
+                except Exception as batch_exc:
+                    is_transient = isinstance(batch_exc, (httpx.TimeoutException, httpx.TransportError)) or (
+                        isinstance(batch_exc, httpx.HTTPStatusError)
+                        and batch_exc.response.status_code in TRANSIENT_HTTP_CODES
+                    )
+                    if is_transient and ask_count > 6:
+                        smaller_count = 6
+                        small_sys, small_user = _build_prompt(skill, smaller_count, avoid_list, written_target=0)
+                        raw_text, model_used = _call_provider_once(
+                            pid, info, small_sys, small_user, http_post=http_post, model_override=active_model
+                        )
+                        active_model = model_used
+                        ask_count = smaller_count
+                    elif collected:
+                        break
+                    else:
+                        raise
+
                 parsed_batch = parse_generated_items(raw_text, skill, ask_count)
                 added_here = 0
                 for item in parsed_batch:
@@ -429,12 +522,15 @@ def generate_questions_with_ai(
                 raise ValueError("AI provider returned only duplicate questions.")
             return {
                 "provider": pid,
-                "model": model,
+                "model": active_model,
                 "skill": skill,
                 "items": collected,
             }
         except Exception as exc:
-            errors.append(f"{pid}: {exc}")
+            clean_msg = sanitize_error(exc, all_secrets)
+            if "503" in clean_msg or "429" in clean_msg or "Service Unavailable" in clean_msg:
+                clean_msg = f"{clean_msg} [upstream temporarily overloaded; retry shortly]"
+            errors.append(f"{pid}: {clean_msg}")
             if preferred != "auto":
                 break
 

@@ -1343,6 +1343,7 @@ def _ai_job_out(conn, job_id: str) -> dict[str, object]:  # type: ignore[no-unty
 
 
 def _run_ai_job(job_id: str, skill: str, requested_count: int, provider_override: str | None = None) -> None:
+    overrides: dict[str, str] = {}
     try:
         with lock:
             conn = connect()
@@ -1425,6 +1426,12 @@ def _run_ai_job(job_id: str, skill: str, requested_count: int, provider_override
             conn.commit()
             conn.close()
     except Exception as exc:
+        cfg_secrets = [
+            info["apiKey"]
+            for info in ai_agent.resolve_ai_config(overrides)["providers"].values()  # type: ignore[union-attr]
+            if info.get("apiKey")
+        ]
+        safe_err = ai_agent.sanitize_error(exc, cfg_secrets)
         with lock:
             conn = connect()
             conn.execute(
@@ -1433,9 +1440,9 @@ def _run_ai_job(job_id: str, skill: str, requested_count: int, provider_override
                 SET status = 'failed', error = ?, message = ?, updated_at = ?
                 WHERE id = ?
                 """,
-                (str(exc), f"Could not generate {skill} questions automatically.", now_iso(), job_id),
+                (safe_err, f"Could not generate {skill} questions automatically.", now_iso(), job_id),
             )
-            record_audit(conn, "ai_agent", "ai_generation_failed", skill, str(exc)[:400])
+            record_audit(conn, "ai_agent", "ai_generation_failed", skill, safe_err[:400])
             conn.commit()
             conn.close()
 
