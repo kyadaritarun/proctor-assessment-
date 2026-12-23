@@ -1,0 +1,12 @@
+# Start the backend server (port 8000)
+
+cd backend
+uvicorn app:app --host 127.0.0.1 --port 8000
+
+# Start the frontend dev server (port 5173)
+
+npm run dev
+
+# make .exe
+
+npx electron-builder --win

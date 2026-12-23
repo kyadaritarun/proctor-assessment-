@@ -1,0 +1,464 @@
+import type { BulkDraftQuestion } from "./bulkQuestions";
+import { envString } from "./config";
+import type { ProfileId } from "./profiles";
+import type { ExamQuestion } from "./questions";
+
+const API_BASE = envString("VITE_API_BASE", "").replace(/\/+$/, "");
+
+function apiUrl(path: string): string {
+  return API_BASE ? `${API_BASE}${path}` : path;
+}
+
+export interface ServerEvent {
+  id: string;
+  signal: string;
+  level: string;
+  message: string;
+  detail: string;
+  at: number;
+  wall: number;
+  review: string | null;
+  shot?: string | null;
+}
+
+export interface AttemptRecord {
+  id: string;
+  candidateName: string;
+  profileId: string;
+  skill?: string | null;
+  examTitle: string;
+  durationMs: number;
+  status: string;
+  startedAt: string;
+  submittedAt: string | null;
+  correct: number | null;
+  choiceCount: number | null;
+  writtenScore?: number | null;
+  writtenScores?: Record<string, number>;
+  flagCount: number;
+  openFlagCount: number;
+  leftCount: number;
+  eventCount: number;
+  trustScore: number;
+  riskLevel: "low" | "medium" | "high";
+  serverNow: string;
+  deadlineAt: string;
+  remainingMs: number;
+  pausedByProctor?: boolean;
+  extraMs?: number;
+  proctorMessage?: string | null;
+  proctorMessageAt?: string | null;
+  terminatedReason?: string | null;
+  candidateToken?: string | null;
+  latestShot: string | null;
+  answers: Record<string, string>;
+  answerSheet?: AnswerSheetItem[];
+  events: ServerEvent[];
+}
+
+export interface AnswerSheetItem {
+  number: number;
+  questionId: string;
+  skill: string;
+  kind: "choice" | "written";
+  prompt: string;
+  selectedId: string | null;
+  selectedText: string;
+  correctId: string | null;
+  correctText: string;
+  result: "correct" | "wrong" | "unanswered" | "written";
+  writtenScore?: number | null;
+}
+
+export interface StaffQuestion extends ExamQuestion {
+  skill: string;
+  position: number;
+  answer: string | null;
+  assignedTo?: string | null;
+  assignedAttemptId?: string | null;
+  assignedAt?: string | null;
+}
+
+export interface HealthSkill {
+  skill: string;
+  count: number;
+  total?: number;
+}
+
+export interface HealthStatus {
+  ok: boolean;
+  snapshotDays: number;
+  requireInvite: boolean;
+  questionCount: number;
+  totalQuestionCount?: number;
+  questionsPerSitting?: number;
+  aiConfigured?: boolean;
+  aiDefaultCount?: number;
+  skills?: HealthSkill[];
+}
+
+export interface AiJobStatus {
+  jobId: string | null;
+  skill: string;
+  status: "ready" | "processing" | "completed" | "failed";
+  provider?: string | null;
+  model?: string | null;
+  requestedCount?: number;
+  generatedCount?: number;
+  availableCount: number;
+  message: string;
+  error?: string | null;
+}
+
+export interface AiProviderStatus {
+  id: "antigravity" | "groq" | "openai" | "gemini" | "custom";
+  label: string;
+  configured: boolean;
+  maskedKey: string;
+  model: string;
+  baseUrl: string;
+}
+
+export interface AiSettingsResponse {
+  preferredProvider: string;
+  defaultCount: number;
+  anyConfigured: boolean;
+  providers: AiProviderStatus[];
+  recentJobs?: AiJobStatus[];
+}
+
+export interface InviteVerifyOut {
+  valid: boolean;
+  code: string;
+  candidateName: string | null;
+  profileId: ProfileId;
+  skill?: string | null;
+  questionCount?: number | null;
+  hasRefShot: boolean;
+  refShot: string | null;
+}
+
+export interface InviteRecord {
+  code: string;
+  candidateName: string | null;
+  profileId: string;
+  skill?: string | null;
+  questionCount?: number | null;
+  hasRefShot: boolean;
+  maxUses: number;
+  usedCount: number;
+  createdAt?: string;
+  expiresAt: string | null;
+}
+
+export interface AuditRecord {
+  id: string;
+  actor: string;
+  action: string;
+  targetId: string;
+  detail: string;
+  createdAt: string;
+}
+
+export type StaffPortal = "admin" | "proctor";
+
+const ADMIN_TOKEN_KEY = "pa-admin-token";
+const PROCTOR_TOKEN_KEY = "pa-proctor-token";
+const CANDIDATE_TOKEN_KEY = "pa-candidate-token";
+
+function tokenKeyFor(portal?: StaffPortal): string {
+  const active: StaffPortal =
+    portal ?? (typeof window !== "undefined" && window.location.hash === "#/proctor" ? "proctor" : "admin");
+  return active === "proctor" ? PROCTOR_TOKEN_KEY : ADMIN_TOKEN_KEY;
+}
+
+export function staffTokenValue(portal?: StaffPortal): string {
+  return sessionStorage.getItem(tokenKeyFor(portal)) ?? "";
+}
+
+export function setStaffToken(token: string, portal?: StaffPortal): void {
+  const key = tokenKeyFor(portal);
+  if (token) sessionStorage.setItem(key, token);
+  else sessionStorage.removeItem(key);
+  window.dispatchEvent(new Event("pa-auth"));
+}
+
+export function candidateTokenValue(): string {
+  return localStorage.getItem(CANDIDATE_TOKEN_KEY) ?? "";
+}
+
+export function setCandidateToken(token: string): void {
+  if (token) localStorage.setItem(CANDIDATE_TOKEN_KEY, token);
+  else localStorage.removeItem(CANDIDATE_TOKEN_KEY);
+}
+
+export class StaffAuthError extends Error {
+  constructor() {
+    super("Staff sign-in required");
+  }
+}
+
+async function readErrorMessage(response: Response): Promise<string> {
+  try {
+    const payload = (await response.json()) as { detail?: string };
+    if (payload.detail) return payload.detail;
+  } catch {
+    // Ignore non-JSON error body.
+  }
+  return `Server returned ${response.status}`;
+}
+
+async function request<T>(
+  path: string,
+  init?: RequestInit & { candidate?: boolean; portal?: StaffPortal },
+): Promise<T> {
+  const portal = init?.portal;
+  const staffToken = staffTokenValue(portal);
+  const candToken = candidateTokenValue();
+  const isCandidate = Boolean(init?.candidate);
+  const response = await fetch(apiUrl(path), {
+    ...init,
+    headers: {
+      "Content-Type": "application/json",
+      ...(!isCandidate && staffToken ? { Authorization: `Bearer ${staffToken}` } : {}),
+      ...(isCandidate && candToken ? { "X-Candidate-Token": candToken } : {}),
+      ...(init?.headers ?? {}),
+    },
+  });
+  if ((response.status === 401 || response.status === 403) && !isCandidate) {
+    if (response.status === 401) setStaffToken("", portal);
+    throw new StaffAuthError();
+  }
+  if (!response.ok) {
+    throw new Error(await readErrorMessage(response));
+  }
+  return response.json() as Promise<T>;
+}
+
+export function checkServer(): Promise<HealthStatus> {
+  return request("/api/health");
+}
+
+export function login(password: string, portal?: StaffPortal): Promise<{ token: string; role?: string }> {
+  return request("/api/auth/login", { method: "POST", body: JSON.stringify({ password, portal }) });
+}
+
+export function verifyInvite(code: string): Promise<InviteVerifyOut> {
+  return request("/api/invites/verify", { method: "POST", body: JSON.stringify({ code }) });
+}
+
+export function listInvites(): Promise<InviteRecord[]> {
+  return request("/api/admin/invites");
+}
+
+export function createInvite(body: {
+  candidateName?: string;
+  profileId: string;
+  skill?: string;
+  questionCount?: number;
+  refShot?: string;
+  maxUses: number;
+  expiresHours: number;
+}): Promise<InviteRecord> {
+  return request("/api/admin/invites", { method: "POST", body: JSON.stringify(body) });
+}
+
+export function getAdminSettings(): Promise<{ questionsPerSitting: number }> {
+  return request("/api/admin/settings");
+}
+
+export function updateAdminSettings(questionsPerSitting: number): Promise<{ questionsPerSitting: number }> {
+  return request("/api/admin/settings", { method: "PUT", body: JSON.stringify({ questionsPerSitting }) });
+}
+
+export function releaseAssignedQuestions(body: {
+  skill?: string;
+  questionId?: string;
+}): Promise<{ released: number; questions: StaffQuestion[] }> {
+  return request("/api/admin/questions/release", { method: "POST", body: JSON.stringify(body) });
+}
+
+export function prepareSkill(skill: string, needed = 1): Promise<AiJobStatus> {
+  return request("/api/skills/prepare", { method: "POST", body: JSON.stringify({ skill, needed }) });
+}
+
+export function getSkillJob(jobId: string): Promise<AiJobStatus> {
+  return request(`/api/skills/jobs/${encodeURIComponent(jobId)}`);
+}
+
+export function getAiSettings(): Promise<AiSettingsResponse> {
+  return request("/api/admin/ai-settings");
+}
+
+export function updateAiSettings(body: {
+  preferredProvider: string;
+  defaultCount: number;
+  antigravityApiKey?: string;
+  antigravityBaseUrl?: string;
+  antigravityModel?: string;
+  groqApiKey?: string;
+  groqModel?: string;
+  openaiApiKey?: string;
+  openaiBaseUrl?: string;
+  openaiModel?: string;
+  geminiApiKey?: string;
+  geminiModel?: string;
+  customApiKey?: string;
+  customBaseUrl?: string;
+  customModel?: string;
+}): Promise<AiSettingsResponse> {
+  return request("/api/admin/ai-settings", { method: "PUT", body: JSON.stringify(body) });
+}
+
+export function adminGenerateQuestions(body: {
+  skill: string;
+  count: number;
+  provider?: string;
+}): Promise<AiJobStatus> {
+  return request("/api/admin/questions/ai-generate", { method: "POST", body: JSON.stringify(body) });
+}
+
+export function listAuditLogs(): Promise<AuditRecord[]> {
+  return request("/api/admin/audit");
+}
+
+export function listStaffQuestions(skill?: string): Promise<StaffQuestion[]> {
+  const qs = skill && skill !== "All" ? `?skill=${encodeURIComponent(skill)}` : "";
+  return request(`/api/admin/questions${qs}`);
+}
+
+export function saveQuestion(question: StaffQuestion, creating: boolean): Promise<StaffQuestion> {
+  const path = creating ? "/api/admin/questions" : `/api/admin/questions/${question.id}`;
+  return request(path, { method: creating ? "POST" : "PUT", body: JSON.stringify(question) });
+}
+
+export function deleteQuestion(questionId: string): Promise<{ deleted: string }> {
+  return request(`/api/admin/questions/${questionId}`, { method: "DELETE" });
+}
+
+export interface BulkUploadResponse {
+  skill: string;
+  uploaded: number;
+  created: number;
+  updated: number;
+  questions: StaffQuestion[];
+}
+
+export function bulkUploadQuestions(body: {
+  skill: string;
+  replaceSkill?: boolean;
+  items: BulkDraftQuestion[];
+}): Promise<BulkUploadResponse> {
+  return request("/api/admin/questions/bulk", { method: "POST", body: JSON.stringify(body) });
+}
+
+export function createAttempt(body: {
+  candidateName: string;
+  profileId: string;
+  skill?: string;
+  examTitle: string;
+  durationMs: number;
+  inviteCode?: string;
+}): Promise<AttemptRecord> {
+  return request("/api/attempts", { method: "POST", body: JSON.stringify(body) });
+}
+
+export function attemptQuestions(attemptId: string): Promise<ExamQuestion[]> {
+  return request(`/api/attempts/${attemptId}/questions`, { candidate: true });
+}
+
+export function getAttempt(attemptId: string, proctor = false): Promise<AttemptRecord> {
+  return request(`/api/attempts/${attemptId}`, { candidate: !proctor, portal: proctor ? "proctor" : undefined });
+}
+
+export function heartbeatAttempt(attemptId: string): Promise<AttemptRecord> {
+  return request(`/api/attempts/${attemptId}/heartbeat`, { method: "POST", candidate: true });
+}
+
+export function saveAnswers(attemptId: string, answers: Record<string, string>): Promise<AttemptRecord> {
+  return request(`/api/attempts/${attemptId}/answers`, { method: "PUT", body: JSON.stringify({ answers }), candidate: true });
+}
+
+export function postEvent(
+  attemptId: string,
+  event: { id: string; signal: string; level: string; message: string; detail: string; at: number; wall: number; shot?: string },
+): Promise<AttemptRecord> {
+  return request(`/api/attempts/${attemptId}/events`, { method: "POST", body: JSON.stringify(event), candidate: true });
+}
+
+export function reviewEvent(attemptId: string, eventId: string, status: "reviewed" | "dismissed"): Promise<AttemptRecord> {
+  return request(`/api/attempts/${attemptId}/events/${eventId}/review`, {
+    method: "POST",
+    body: JSON.stringify({ status }),
+    portal: "proctor",
+  });
+}
+
+export function proctorCommand(
+  attemptId: string,
+  body: { action: "warn" | "pause" | "resume" | "extend" | "terminate"; message?: string; minutes?: number },
+): Promise<AttemptRecord> {
+  return request(`/api/attempts/${attemptId}/command`, {
+    method: "POST",
+    body: JSON.stringify(body),
+    portal: "proctor",
+  });
+}
+
+export function gradeAttempt(attemptId: string, writtenScores: Record<string, number>): Promise<AttemptRecord> {
+  return request(`/api/attempts/${attemptId}/grade`, {
+    method: "POST",
+    body: JSON.stringify({ writtenScores }),
+    portal: "proctor",
+  });
+}
+
+export function submitAttempt(attemptId: string, answers: Record<string, string>): Promise<AttemptRecord> {
+  return request(`/api/attempts/${attemptId}/submit`, { method: "POST", body: JSON.stringify({ answers }), candidate: true });
+}
+
+export function listAttempts(): Promise<AttemptRecord[]> {
+  return request("/api/attempts", { portal: "proctor" });
+}
+
+export interface AdminCandidate {
+  name: string;
+  sittings: number;
+  submitted: number;
+  inProgress: number;
+  lastAttemptId: string;
+  lastExam: string;
+  lastStatus: string;
+  lastResult: string | null;
+  lastStartedAt: string;
+}
+
+export interface AdminSummary {
+  users: number;
+  usersSubmitted: number;
+  sittings: number;
+  submittedSittings: number;
+  inProgressSittings: number;
+  candidates: AdminCandidate[];
+}
+
+export function adminSummary(): Promise<AdminSummary> {
+  return request("/api/admin/summary");
+}
+
+export async function downloadCsv(path: string, filename: string, portal?: StaffPortal): Promise<void> {
+  const token = staffTokenValue(portal);
+  const response = await fetch(apiUrl(path), { headers: token ? { Authorization: `Bearer ${token}` } : {} });
+  if (response.status === 401) {
+    setStaffToken("", portal);
+    throw new StaffAuthError();
+  }
+  if (!response.ok) throw new Error(`Server returned ${response.status}`);
+  const blob = await response.blob();
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = filename;
+  link.click();
+  URL.revokeObjectURL(url);
+}

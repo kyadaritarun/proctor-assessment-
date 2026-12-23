@@ -1,0 +1,778 @@
+import json
+import os
+import tempfile
+import time
+import unittest
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+from fastapi.testclient import TestClient
+
+import ai_agent
+import app as backend_app
+
+
+class ClockAndSecurityTests(unittest.TestCase):
+    def test_remaining_uses_the_server_start_and_extra_ms(self) -> None:
+        started = datetime(2026, 12, 16, 10, 0, tzinfo=timezone.utc)
+        now = started + timedelta(seconds=90)
+        self.assertEqual(backend_app.remaining_ms(started, 20 * 60 * 1000, now), 20 * 60 * 1000 - 90_000)
+
+        after = started + timedelta(minutes=21)
+        self.assertEqual(backend_app.remaining_ms(started, 20 * 60 * 1000, after), 0)
+        self.assertEqual(
+            backend_app.remaining_ms(started, 20 * 60 * 1000, after, extra_ms=5 * 60 * 1000),
+            4 * 60 * 1000,
+        )
+
+    def test_trust_score_ignores_dismissed_and_weights_severity(self) -> None:
+        score, risk = backend_app.compute_trust_score(
+            [
+                {"signal": "look_away", "level": "nudge", "review": None},
+                {"signal": "left_exam", "level": "flag", "review": None},
+                {"signal": "identity_mismatch", "level": "flag", "review": None},
+                {"signal": "second_face", "level": "flag", "review": "dismissed"},
+            ]
+        )
+        self.assertEqual(score, 57)
+        self.assertEqual(risk, "medium")
+
+    def test_snapshot_encryption_roundtrip(self) -> None:
+        sample = "data:image/jpeg;base64,/9j/4AAQSkZJRg=="
+        encrypted = backend_app.encrypt_shot(sample)
+        self.assertIsNotNone(encrypted)
+        if backend_app._CIPHER is not None and encrypted is not None:
+            self.assertTrue(encrypted.startswith("enc:"))
+        self.assertEqual(backend_app.decrypt_shot(encrypted), sample)
+        self.assertEqual(backend_app.decrypt_shot(sample), sample)
+
+    def test_end_to_end_tokens_invites_commands_grading_and_audit(self) -> None:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            old_db = backend_app.DB_PATH
+            old_force = backend_app.FORCE_SQLITE
+            backend_app.DB_PATH = Path(tmp) / "test.sqlite"
+            backend_app.FORCE_SQLITE = True
+            try:
+                backend_app.init_db()
+                with TestClient(backend_app.app) as client:
+                    # Public questions route now requires staff auth
+                    self.assertEqual(client.get("/api/questions").status_code, 401)
+
+                    login = client.post("/api/auth/login", json={"password": backend_app.STAFF_PASSWORD})
+                    self.assertEqual(login.status_code, 200)
+                    staff_headers = {"Authorization": f"Bearer {login.json()['token']}"}
+
+                    # Question bank starts empty (no static seed questions); populate dynamically.
+                    self.assertEqual(client.get("/api/health").json()["questionCount"], 0)
+                    client.post(
+                        "/api/admin/questions/bulk",
+                        headers=staff_headers,
+                        json={
+                            "skill": "Operations",
+                            "items": [
+                                {
+                                    "id": "ops-1",
+                                    "kind": "choice",
+                                    "prompt": "How to respond first to a delay?",
+                                    "options": [
+                                        {"id": "a", "label": "Inform customer immediately."},
+                                        {"id": "b", "label": "Hide it."},
+                                    ],
+                                    "answer": "a",
+                                },
+                                {
+                                    "id": "forty-eight",
+                                    "kind": "written",
+                                    "prompt": "Write a 48-hour update.",
+                                },
+                            ],
+                        },
+                    )
+
+                    invite = client.post(
+                        "/api/admin/invites",
+                        headers=staff_headers,
+                        json={"candidateName": "Ada", "profileId": "senior", "maxUses": 1, "expiresHours": 24},
+                    )
+                    self.assertEqual(invite.status_code, 200)
+                    code = invite.json()["code"]
+
+                    verified = client.post("/api/invites/verify", json={"code": code})
+                    self.assertEqual(verified.status_code, 200)
+                    self.assertEqual(verified.json()["profileId"], "senior")
+
+                    created = client.post(
+                        "/api/attempts",
+                        json={
+                            "candidateName": "Ada",
+                            "profileId": "hiring",
+                            "examTitle": "Operations judgment",
+                            "durationMs": 1_200_000,
+                            "inviteCode": code,
+                        },
+                    )
+                    self.assertEqual(created.status_code, 200)
+                    attempt = created.json()
+                    attempt_id = attempt["id"]
+                    token = attempt["candidateToken"]
+                    self.assertTrue(token)
+                    self.assertEqual(attempt["profileId"], "senior")
+
+                    # Candidate endpoints reject missing/wrong candidate token
+                    self.assertEqual(client.get(f"/api/attempts/{attempt_id}/questions").status_code, 401)
+                    cand_headers = {"X-Candidate-Token": token}
+                    qs = client.get(f"/api/attempts/{attempt_id}/questions", headers=cand_headers)
+                    self.assertEqual(qs.status_code, 200)
+                    self.assertEqual(len(qs.json()), 2)
+
+                    # Proctor commands: pause -> resume -> extend -> warn -> grade -> terminate
+                    paused = client.post(f"/api/attempts/{attempt_id}/command", headers=staff_headers, json={"action": "pause"})
+                    self.assertTrue(paused.json()["pausedByProctor"])
+
+                    resumed = client.post(f"/api/attempts/{attempt_id}/command", headers=staff_headers, json={"action": "resume"})
+                    self.assertFalse(resumed.json()["pausedByProctor"])
+
+                    extended = client.post(
+                        f"/api/attempts/{attempt_id}/command",
+                        headers=staff_headers,
+                        json={"action": "extend", "minutes": 5},
+                    )
+                    self.assertGreaterEqual(extended.json()["extraMs"], 300_000)
+
+                    warned = client.post(
+                        f"/api/attempts/{attempt_id}/command",
+                        headers=staff_headers,
+                        json={"action": "warn", "message": "Look at camera"},
+                    )
+                    self.assertEqual(warned.json()["proctorMessage"], "Look at camera")
+
+                    graded = client.post(
+                        f"/api/attempts/{attempt_id}/grade",
+                        headers=staff_headers,
+                        json={"writtenScores": {"forty-eight": 8.5}},
+                    )
+                    self.assertEqual(graded.json()["writtenScore"], 8.5)
+
+                    terminated = client.post(
+                        f"/api/attempts/{attempt_id}/command",
+                        headers=staff_headers,
+                        json={"action": "terminate", "message": "Policy breach"},
+                    )
+                    self.assertEqual(terminated.json()["status"], "terminated")
+
+                    hb = client.post(f"/api/attempts/{attempt_id}/heartbeat", headers=cand_headers)
+                    self.assertEqual(hb.json()["status"], "terminated")
+
+                    audit = client.get("/api/admin/audit", headers=staff_headers)
+                    self.assertEqual(audit.status_code, 200)
+                    actions = {row["action"] for row in audit.json()}
+                    self.assertIn("invite_created", actions)
+                    self.assertIn("proctor_terminate", actions)
+                    self.assertIn("attempt_graded", actions)
+            finally:
+                backend_app.DB_PATH = old_db
+                backend_app.FORCE_SQLITE = old_force
+
+    def test_bulk_upload_and_skill_scoped_delivery(self) -> None:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            old_db = backend_app.DB_PATH
+            old_force = backend_app.FORCE_SQLITE
+            backend_app.DB_PATH = Path(tmp) / "skills.sqlite"
+            backend_app.FORCE_SQLITE = True
+            try:
+                backend_app.init_db()
+                with TestClient(backend_app.app) as client:
+                    login = client.post("/api/auth/login", json={"password": backend_app.STAFF_PASSWORD})
+                    staff_headers = {"Authorization": f"Bearer {login.json()['token']}"}
+
+                    res_py = client.post(
+                        "/api/admin/questions/bulk",
+                        headers=staff_headers,
+                        json={
+                            "skill": "Python",
+                            "items": [
+                                {
+                                    "kind": "choice",
+                                    "prompt": "Which keyword defines a function in Python?",
+                                    "options": [
+                                        {"id": "a", "label": "func"},
+                                        {"id": "b", "label": "def"},
+                                        {"id": "c", "label": "fn"},
+                                        {"id": "d", "label": "lambda"},
+                                    ],
+                                    "answer": "b",
+                                },
+                                {
+                                    "kind": "choice",
+                                    "prompt": "Which type stores key-value pairs in Python?",
+                                    "options": [
+                                        {"id": "a", "label": "list"},
+                                        {"id": "b", "label": "dict"},
+                                    ],
+                                    "answer": "b",
+                                },
+                                {
+                                    "kind": "written",
+                                    "prompt": "Explain list comprehension vs generator expression.",
+                                },
+                            ],
+                        },
+                    )
+                    self.assertEqual(res_py.status_code, 200)
+                    self.assertEqual(res_py.json()["uploaded"], 3)
+
+                    res_sql = client.post(
+                        "/api/admin/questions/bulk",
+                        headers=staff_headers,
+                        json={
+                            "skill": "SQL",
+                            "items": [
+                                {
+                                    "kind": "choice",
+                                    "prompt": "Which SQL clause filters grouped rows?",
+                                    "options": [
+                                        {"id": "a", "label": "WHERE"},
+                                        {"id": "b", "label": "HAVING"},
+                                    ],
+                                    "answer": "b",
+                                }
+                            ],
+                        },
+                    )
+                    self.assertEqual(res_sql.status_code, 200)
+
+                    py_bank = client.get("/api/admin/questions?skill=Python", headers=staff_headers).json()
+                    self.assertEqual(len(py_bank), 3)
+                    self.assertTrue(all(item["skill"] == "Python" for item in py_bank))
+
+                    health = client.get("/api/health").json()
+                    skill_counts = {s["skill"]: s["count"] for s in health["skills"]}
+                    self.assertEqual(skill_counts.get("Python"), 3)
+                    self.assertEqual(skill_counts.get("SQL"), 1)
+
+                    created = client.post(
+                        "/api/attempts",
+                        json={
+                            "candidateName": "Grace",
+                            "profileId": "hiring",
+                            "skill": "Python",
+                            "examTitle": "Python Technical Check",
+                            "durationMs": 1_200_000,
+                        },
+                    )
+                    self.assertEqual(created.status_code, 200)
+                    attempt = created.json()
+                    self.assertEqual(attempt["skill"], "Python")
+                    cand_headers = {"X-Candidate-Token": attempt["candidateToken"]}
+                    delivered = client.get(f"/api/attempts/{attempt['id']}/questions", headers=cand_headers).json()
+                    self.assertEqual(len(delivered), 3)
+                    self.assertTrue(all(q["skill"] == "Python" for q in delivered))
+
+                    # Active attempts never expose the checked answer sheet yet.
+                    active_state = client.get(f"/api/attempts/{attempt['id']}", headers=cand_headers).json()
+                    self.assertEqual(active_state["answerSheet"], [])
+
+                    # Answer first Python MCQ wrongly ("a") and second Python MCQ correctly ("b").
+                    mcqs = [q for q in delivered if q["kind"] == "choice"]
+                    sub = client.post(
+                        f"/api/attempts/{attempt['id']}/submit",
+                        headers=cand_headers,
+                        json={"answers": {mcqs[0]["id"]: "a", mcqs[1]["id"]: "b"}},
+                    )
+                    self.assertEqual(sub.status_code, 200)
+                    # Candidate NEVER receives scores or answer sheet (Proctor-only)
+                    sub_json = sub.json()
+                    self.assertIsNone(sub_json["correct"])
+                    self.assertIsNone(sub_json["choiceCount"])
+                    self.assertEqual(sub_json["answers"], {})
+                    self.assertEqual(sub_json["answerSheet"], [])
+
+                    # Admin portal login cannot access Proctor-only results or answer sheets
+                    admin_login = client.post("/api/auth/login", json={"password": backend_app.ADMIN_PASSWORD, "portal": "admin"})
+                    self.assertEqual(admin_login.status_code, 200)
+                    admin_headers = {"Authorization": f"Bearer {admin_login.json()['token']}"}
+                    self.assertEqual(client.get("/api/attempts", headers=admin_headers).status_code, 403)
+                    self.assertEqual(client.get("/api/admin/results.csv", headers=admin_headers).status_code, 403)
+                    summary = client.get("/api/admin/summary", headers=admin_headers).json()
+                    self.assertIsNone(summary["candidates"][0]["lastResult"])
+
+                    # Only Proctor portal receives checked scores & Checked Answer Sheet
+                    proctor_login = client.post("/api/auth/login", json={"password": backend_app.CONSOLE_PASSWORD, "portal": "proctor"})
+                    self.assertEqual(proctor_login.status_code, 200)
+                    proctor_headers = {"Authorization": f"Bearer {proctor_login.json()['token']}"}
+
+                    proctor_view = client.get(f"/api/attempts/{attempt['id']}", headers=proctor_headers)
+                    self.assertEqual(proctor_view.status_code, 200)
+                    p_json = proctor_view.json()
+                    self.assertEqual(p_json["correct"], 1)
+                    self.assertEqual(p_json["choiceCount"], 2)
+                    sheet = p_json["answerSheet"]
+                    self.assertEqual(len(sheet), 3)
+                    by_qid = {item["questionId"]: item for item in sheet}
+                    self.assertEqual(by_qid[mcqs[0]["id"]]["result"], "wrong")
+                    self.assertEqual(by_qid[mcqs[0]["id"]]["correctId"], "b")
+                    self.assertEqual(by_qid[mcqs[1]["id"]]["result"], "correct")
+                    self.assertEqual(by_qid[mcqs[1]["id"]]["selectedId"], "b")
+
+                    res_csv = client.get("/api/admin/results.csv", headers=proctor_headers)
+                    self.assertEqual(res_csv.status_code, 200)
+                    self.assertIn("Grace", res_csv.text)
+            finally:
+                backend_app.DB_PATH = old_db
+                backend_app.FORCE_SQLITE = old_force
+
+    def test_no_question_repeats_across_different_students(self) -> None:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            old_db = backend_app.DB_PATH
+            old_force = backend_app.FORCE_SQLITE
+            backend_app.DB_PATH = Path(tmp) / "unique.sqlite"
+            backend_app.FORCE_SQLITE = True
+            try:
+                backend_app.init_db()
+                with TestClient(backend_app.app) as client:
+                    login = client.post("/api/auth/login", json={"password": backend_app.STAFF_PASSWORD})
+                    staff_headers = {"Authorization": f"Bearer {login.json()['token']}"}
+
+                    client.post(
+                        "/api/admin/questions/bulk",
+                        headers=staff_headers,
+                        json={
+                            "skill": "Java",
+                            "items": [
+                                {
+                                    "id": f"java-{idx}",
+                                    "kind": "choice",
+                                    "prompt": f"Java question {idx}?",
+                                    "options": [{"id": "a", "label": "Yes"}, {"id": "b", "label": "No"}],
+                                    "answer": "a",
+                                }
+                                for idx in range(1, 5)
+                            ],
+                        },
+                    )
+                    cfg = client.put("/api/admin/settings", headers=staff_headers, json={"questionsPerSitting": 2})
+                    self.assertEqual(cfg.status_code, 200)
+                    self.assertEqual(cfg.json()["questionsPerSitting"], 2)
+
+                    # Student 1 takes 2 unique questions
+                    s1 = client.post(
+                        "/api/attempts",
+                        json={
+                            "candidateName": "Student One",
+                            "profileId": "hiring",
+                            "skill": "Java",
+                            "examTitle": "Java Check",
+                            "durationMs": 1_200_000,
+                        },
+                    )
+                    self.assertEqual(s1.status_code, 200)
+                    q1 = client.get(
+                        f"/api/attempts/{s1.json()['id']}/questions",
+                        headers={"X-Candidate-Token": s1.json()["candidateToken"]},
+                    ).json()
+                    ids1 = {item["id"] for item in q1}
+                    self.assertEqual(len(ids1), 2)
+
+                    # Student 2 gets the remaining 2 questions with zero overlap
+                    s2 = client.post(
+                        "/api/attempts",
+                        json={
+                            "candidateName": "Student Two",
+                            "profileId": "hiring",
+                            "skill": "Java",
+                            "examTitle": "Java Check",
+                            "durationMs": 1_200_000,
+                        },
+                    )
+                    self.assertEqual(s2.status_code, 200)
+                    q2 = client.get(
+                        f"/api/attempts/{s2.json()['id']}/questions",
+                        headers={"X-Candidate-Token": s2.json()["candidateToken"]},
+                    ).json()
+                    ids2 = {item["id"] for item in q2}
+                    self.assertEqual(len(ids2), 2)
+                    self.assertTrue(ids1.isdisjoint(ids2))
+
+                    # Student 3 is blocked with 409 because no unused Java questions remain
+                    s3 = client.post(
+                        "/api/attempts",
+                        json={
+                            "candidateName": "Student Three",
+                            "profileId": "hiring",
+                            "skill": "Java",
+                            "examTitle": "Java Check",
+                            "durationMs": 1_200_000,
+                        },
+                    )
+                    self.assertEqual(s3.status_code, 409)
+
+                    # Admin releases assignments for Java -> Student 3 can now start cleanly
+                    rel = client.post("/api/admin/questions/release", headers=staff_headers, json={"skill": "Java"})
+                    self.assertEqual(rel.status_code, 200)
+                    self.assertEqual(rel.json()["released"], 4)
+
+                    s3_retry = client.post(
+                        "/api/attempts",
+                        json={
+                            "candidateName": "Student Three",
+                            "profileId": "hiring",
+                            "skill": "Java",
+                            "examTitle": "Java Check",
+                            "durationMs": 1_200_000,
+                        },
+                    )
+                    self.assertEqual(s3_retry.status_code, 200)
+            finally:
+                backend_app.DB_PATH = old_db
+                backend_app.FORCE_SQLITE = old_force
+
+    def test_ai_agent_auto_generates_missing_skill_and_delivers_exam(self) -> None:
+        class FakeResp:
+            def __init__(self, payload: dict) -> None:
+                self._payload = payload
+
+            def raise_for_status(self) -> None:
+                return None
+
+            def json(self) -> dict:
+                return self._payload
+
+        seen_urls: list[str] = []
+
+        def fake_post(url: str, **_kwargs) -> FakeResp:
+            seen_urls.append(url)
+            if "groq.com" in url:
+                # Simulated Groq failure so 'auto' falls back cleanly to Antigravity/Gemini
+                raise RuntimeError("Groq transient 503")
+            generated = [
+                {
+                    "kind": "choice",
+                    "prompt": "Which SQL keyword groups identical rows before aggregation?",
+                    "options": [
+                        {"id": "a", "label": "ORDER BY"},
+                        {"id": "b", "label": "GROUP BY"},
+                        {"id": "c", "label": "DISTINCT"},
+                        {"id": "d", "label": "HAVING"},
+                    ],
+                    "answer": "b",
+                },
+                {
+                    "kind": "choice",
+                    "prompt": "Which constraint enforces uniqueness and disallows NULL?",
+                    "options": [
+                        {"id": "a", "label": "FOREIGN KEY"},
+                        {"id": "b", "label": "INDEX"},
+                        {"id": "c", "label": "PRIMARY KEY"},
+                        {"id": "d", "label": "DEFAULT"},
+                    ],
+                    "answer": "c",
+                },
+                {
+                    "kind": "written",
+                    "prompt": "Explain when a composite index improves SQL query performance.",
+                },
+            ]
+            if "generativelanguage.googleapis.com" in url:
+                return FakeResp(
+                    {"candidates": [{"content": {"parts": [{"text": json.dumps(generated)}]}}]}
+                )
+            return FakeResp(
+                {"choices": [{"message": {"content": json.dumps(generated)}}]}
+            )
+
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            old_db = backend_app.DB_PATH
+            old_force = backend_app.FORCE_SQLITE
+            old_transport = backend_app.AI_HTTP_POST
+            backend_app.DB_PATH = Path(tmp) / "ai_test.sqlite"
+            backend_app.FORCE_SQLITE = True
+            backend_app.AI_HTTP_POST = fake_post
+            try:
+                backend_app.init_db()
+                with TestClient(backend_app.app) as client:
+                    # Without any API keys, missing SQL returns clear 400 guidance
+                    missing_no_key = client.post("/api/skills/prepare", json={"skill": "SQL"})
+                    self.assertEqual(missing_no_key.status_code, 400)
+
+                    login = client.post("/api/auth/login", json={"password": backend_app.STAFF_PASSWORD})
+                    staff_headers = {"Authorization": f"Bearer {login.json()['token']}"}
+
+                    # Configure Antigravity + Groq keys via Admin AI settings endpoint
+                    saved_cfg = client.put(
+                        "/api/admin/ai-settings",
+                        headers=staff_headers,
+                        json={
+                            "preferredProvider": "auto",
+                            "defaultCount": 3,
+                            "antigravityApiKey": "AIza-test-antigravity-1234",
+                            "groqApiKey": "gsk_test_groq_5678",
+                        },
+                    )
+                    self.assertEqual(saved_cfg.status_code, 200)
+                    self.assertTrue(saved_cfg.json()["anyConfigured"])
+
+                    # Public/staff AI summary hides raw keys cleanly
+                    info = client.get("/api/admin/ai-settings", headers=staff_headers).json()
+                    anti = next(p for p in info["providers"] if p["id"] == "antigravity")
+                    self.assertTrue(anti["configured"])
+                    self.assertNotIn("AIza-test-antigravity-1234", json.dumps(info))
+                    self.assertEqual(anti["maskedKey"], "AIza...1234")
+
+                    # Candidate asks for missing skill "SQL" -> backend immediately starts background AI job
+                    prep = client.post("/api/skills/prepare", json={"skill": "SQL"})
+                    self.assertEqual(prep.status_code, 200)
+                    prep_json = prep.json()
+                    self.assertEqual(prep_json["status"], "processing")
+                    job_id = prep_json["jobId"]
+                    self.assertTrue(job_id)
+
+                    # Poll job until background generation saves SQL questions into database
+                    final_job = None
+                    for _ in range(40):
+                        polled = client.get(f"/api/skills/jobs/{job_id}")
+                        self.assertEqual(polled.status_code, 200)
+                        final_job = polled.json()
+                        if final_job["status"] != "processing":
+                            break
+                        time.sleep(0.05)
+
+                    self.assertIsNotNone(final_job)
+                    self.assertEqual(final_job["status"], "completed")
+                    self.assertEqual(final_job["generatedCount"], 3)
+                    self.assertEqual(final_job["availableCount"], 3)
+
+                    # Verify health and DB now show SQL skill with 3 unused questions
+                    health = client.get("/api/health").json()
+                    self.assertTrue(health["aiConfigured"])
+                    self.assertEqual({s["skill"]: s["count"] for s in health["skills"]}.get("SQL"), 3)
+
+                    # Second prepare call for SQL returns immediately ready (no duplicate generation)
+                    prep2 = client.post("/api/skills/prepare", json={"skill": "SQL"})
+                    self.assertEqual(prep2.json()["status"], "ready")
+
+                    # Student starts SQL exam cleanly using the newly generated Q&As
+                    created = client.post(
+                        "/api/attempts",
+                        json={
+                            "candidateName": "Linus",
+                            "profileId": "hiring",
+                            "skill": "SQL",
+                            "examTitle": "SQL Assessment",
+                            "durationMs": 1_200_000,
+                        },
+                    )
+                    self.assertEqual(created.status_code, 200)
+                    delivered = client.get(
+                        f"/api/attempts/{created.json()['id']}/questions",
+                        headers={"X-Candidate-Token": created.json()["candidateToken"]},
+                    ).json()
+                    self.assertEqual(len(delivered), 3)
+                    self.assertTrue(all(item["skill"] == "SQL" for item in delivered))
+                    self.assertTrue(any("generativelanguage" in u for u in seen_urls))
+
+                    # Verify audit log recorded AI job generation
+                    audit_actions = {row["action"] for row in client.get("/api/admin/audit", headers=staff_headers).json()}
+                    self.assertIn("ai_questions_generated", audit_actions)
+            finally:
+                for thread in list(backend_app._active_ai_threads):
+                    thread.join(timeout=1.0)
+                backend_app.AI_HTTP_POST = old_transport
+                backend_app.DB_PATH = old_db
+                backend_app.FORCE_SQLITE = old_force
+
+    def test_ai_agent_providers_and_fenced_json_parsing(self) -> None:
+        class FakeResp:
+            def __init__(self, payload: dict) -> None:
+                self._payload = payload
+
+            def raise_for_status(self) -> None:
+                return None
+
+            def json(self) -> dict:
+                return self._payload
+
+        called: list[tuple[str, str]] = []
+
+        def fake_post(url: str, headers: dict, json: dict, **_kwargs) -> FakeResp:
+            called.append((url, headers.get("Authorization", "")))
+            fenced = (
+                "```json\n"
+                '[{"kind":"choice","prompt":"What does Docker build use?","options":['
+                '{"id":"a","label":"Dockerfile"},{"id":"b","label":"Makefile"}],'
+                '"answer":"Dockerfile"}]\n'
+                "```"
+            )
+            if "generativelanguage.googleapis.com" in url:
+                return FakeResp({"candidates": [{"content": {"parts": [{"text": fenced}]}}]})
+            return FakeResp({"choices": [{"message": {"content": fenced}}]})
+
+        # Groq OpenAI-compatible path
+        groq_res = ai_agent.generate_questions_with_ai(
+            skill="Docker",
+            count=1,
+            overrides={"ai_provider": "groq", "ai_key_groq": "gsk_12345678"},
+            http_post=fake_post,
+        )
+        self.assertEqual(groq_res["provider"], "groq")
+        self.assertEqual(groq_res["items"][0]["answer"], "a")
+
+        # OpenAI path
+        openai_res = ai_agent.generate_questions_with_ai(
+            skill="Docker",
+            count=1,
+            overrides={"ai_provider": "openai", "ai_key_openai": "sk-proj-9999"},
+            http_post=fake_post,
+        )
+        self.assertEqual(openai_res["provider"], "openai")
+
+        # Antigravity custom OpenAI gateway path
+        anti_res = ai_agent.generate_questions_with_ai(
+            skill="Docker",
+            count=1,
+            overrides={
+                "ai_provider": "antigravity",
+                "ai_key_antigravity": "ag-key-1234",
+                "ai_antigravity_base_url": "https://gateway.example.com/v1",
+            },
+            http_post=fake_post,
+        )
+        self.assertEqual(anti_res["provider"], "antigravity")
+        self.assertTrue(any("groq.com" in u for u, _ in called))
+        self.assertTrue(any("openai.com" in u for u, _ in called))
+        self.assertTrue(any("gateway.example.com/v1/chat/completions" in u for u, _ in called))
+
+    def test_env_dev_loader_selects_domain_config(self) -> None:
+        old_env = os.environ.get("PROCTOR_ENV")
+        old_cors = os.environ.get("PROCTOR_CORS_ORIGINS")
+        old_app = os.environ.get("PROCTOR_APP_URL")
+        old_api = os.environ.get("PROCTOR_API_URL")
+        try:
+            os.environ["PROCTOR_ENV"] = "dev"
+            os.environ.pop("PROCTOR_CORS_ORIGINS", None)
+            os.environ.pop("PROCTOR_APP_URL", None)
+            os.environ.pop("PROCTOR_API_URL", None)
+            backend_app.load_env_files()
+            self.assertEqual(os.environ.get("PROCTOR_APP_URL"), "https://assessment.adthentic.ai")
+            self.assertEqual(os.environ.get("PROCTOR_API_URL"), "https://assessmentbackend.adthentic.ai")
+            self.assertIn("https://assessment.adthentic.ai", os.environ.get("PROCTOR_CORS_ORIGINS", ""))
+        finally:
+            if old_env is None:
+                os.environ.pop("PROCTOR_ENV", None)
+            else:
+                os.environ["PROCTOR_ENV"] = old_env
+            if old_cors is None:
+                os.environ.pop("PROCTOR_CORS_ORIGINS", None)
+            else:
+                os.environ["PROCTOR_CORS_ORIGINS"] = old_cors
+            if old_app is None:
+                os.environ.pop("PROCTOR_APP_URL", None)
+            else:
+                os.environ["PROCTOR_APP_URL"] = old_app
+            if old_api is None:
+                os.environ.pop("PROCTOR_API_URL", None)
+            else:
+                os.environ["PROCTOR_API_URL"] = old_api
+
+    def test_thirty_question_batch_generation_and_delivery(self) -> None:
+        class FakeResp:
+            def __init__(self, payload: dict) -> None:
+                self._payload = payload
+
+            def raise_for_status(self) -> None:
+                return None
+
+            def json(self) -> dict:
+                return self._payload
+
+        batch_calls = 0
+
+        def fake_post(_url: str, **_kwargs) -> FakeResp:
+            nonlocal batch_calls
+            batch_calls += 1
+            start_idx = (batch_calls - 1) * 15 + 1
+            items = [
+                {
+                    "kind": "choice",
+                    "prompt": f"SQL unique question #{idx} for 30-question pool?",
+                    "options": [
+                        {"id": "a", "label": "Option A"},
+                        {"id": "b", "label": "Option B"},
+                        {"id": "c", "label": "Option C"},
+                        {"id": "d", "label": "Option D"},
+                    ],
+                    "answer": "a",
+                }
+                for idx in range(start_idx, start_idx + 15)
+            ]
+            return FakeResp({"choices": [{"message": {"content": json.dumps(items)}}]})
+
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            old_db = backend_app.DB_PATH
+            old_force = backend_app.FORCE_SQLITE
+            old_transport = backend_app.AI_HTTP_POST
+            backend_app.DB_PATH = Path(tmp) / "thirty.sqlite"
+            backend_app.FORCE_SQLITE = True
+            backend_app.AI_HTTP_POST = fake_post
+            try:
+                backend_app.init_db()
+                with TestClient(backend_app.app) as client:
+                    login = client.post("/api/auth/login", json={"password": backend_app.STAFF_PASSWORD, "portal": "admin"})
+                    admin_headers = {"Authorization": f"Bearer {login.json()['token']}"}
+
+                    res_cfg = client.put(
+                        "/api/admin/ai-settings",
+                        headers=admin_headers,
+                        json={"preferredProvider": "groq", "defaultCount": 30, "groqApiKey": "gsk_test_thirty"},
+                    )
+                    self.assertEqual(res_cfg.status_code, 200)
+                    self.assertEqual(res_cfg.json()["defaultCount"], 30)
+
+                    res_limit = client.put(
+                        "/api/admin/settings",
+                        headers=admin_headers,
+                        json={"questionsPerSitting": 30},
+                    )
+                    self.assertEqual(res_limit.status_code, 200)
+
+                    prep = client.post("/api/skills/prepare", json={"skill": "SQL"})
+                    self.assertEqual(prep.status_code, 200)
+                    job_id = prep.json()["jobId"]
+                    final_job = None
+                    for _ in range(50):
+                        polled = client.get(f"/api/skills/jobs/{job_id}").json()
+                        if polled["status"] != "processing":
+                            final_job = polled
+                            break
+                        time.sleep(0.05)
+
+                    self.assertIsNotNone(final_job)
+                    self.assertEqual(final_job["status"], "completed")
+                    self.assertEqual(final_job["generatedCount"], 30)
+                    self.assertEqual(batch_calls, 2)
+
+                    attempt = client.post(
+                        "/api/attempts",
+                        json={
+                            "candidateName": "Thirty Tester",
+                            "profileId": "hiring",
+                            "skill": "SQL",
+                            "examTitle": "SQL Full Test",
+                            "durationMs": 1_200_000,
+                        },
+                    )
+                    self.assertEqual(attempt.status_code, 200)
+                    delivered = client.get(
+                        f"/api/attempts/{attempt.json()['id']}/questions",
+                        headers={"X-Candidate-Token": attempt.json()["candidateToken"]},
+                    ).json()
+                    self.assertEqual(len(delivered), 30)
+            finally:
+                for thread in list(backend_app._active_ai_threads):
+                    thread.join(timeout=1.0)
+                backend_app.AI_HTTP_POST = old_transport
+                backend_app.DB_PATH = old_db
+                backend_app.FORCE_SQLITE = old_force
+
+
+if __name__ == "__main__":
+    unittest.main()

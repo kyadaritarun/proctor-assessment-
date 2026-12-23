@@ -1,0 +1,1560 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { playAlertChime } from "./alertTone";
+import {
+  attemptQuestions,
+  checkServer,
+  createAttempt,
+  getAttempt,
+  getSkillJob,
+  heartbeatAttempt,
+  postEvent,
+  prepareSkill,
+  saveAnswers,
+  setCandidateToken,
+  submitAttempt,
+  verifyInvite,
+  type AiJobStatus,
+  type AttemptRecord,
+  type HealthSkill,
+  type InviteVerifyOut,
+} from "./api";
+import { envNumber, envProfile } from "./config";
+import { desktopBridge, type DesktopEnvironment } from "./desktop";
+import { isLookingAway } from "./engine";
+import { AdminPanel } from "./AdminPanel";
+import { captureLiveFace, compareFaceEmbeddings, loadFaceModels, type ExtractedFace } from "./faceVerify";
+import { evaluateIntegrity, type IntegrityEvent } from "./integrity";
+import { ProctorConsole } from "./ProctorConsole";
+import { profileById, type ProfileId } from "./profiles";
+import { EXAM_TITLE, type ExamQuestion } from "./questions";
+import { StaffGate } from "./StaffGate";
+import { EventSyncQueue, type QueuedEvent } from "./syncQueue";
+import { useMonitor } from "./useMonitor";
+import { VerifyStep, type VerifiedIdentity } from "./VerifyStep";
+
+type Phase = "start" | "check" | "rules" | "verify" | "exam" | "done";
+type IdentityState = "verified" | "mismatch" | "unverified";
+
+const ATTEMPT_KEY = "pa-attempt-id";
+const DEFAULT_PROFILE = envProfile("VITE_EXAM_PROFILE", "hiring");
+const CHECK_MS = envNumber("VITE_DEVICE_CHECK_MS", 3 * 60 * 1000);
+const ID_RECHECK_MS = envNumber("VITE_ID_RECHECK_MS", 25 * 1000);
+const BG_SCAN_MS = envNumber("VITE_BG_SCAN_MS", 6 * 1000);
+
+function snapVideoFrame(video: HTMLVideoElement | null): string | undefined {
+  if (!video || video.readyState < 2 || video.videoWidth === 0) return undefined;
+  const canvas = document.createElement("canvas");
+  canvas.width = 320;
+  canvas.height = 240;
+  const ctx = canvas.getContext("2d");
+  if (!ctx) return undefined;
+  ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+  return canvas.toDataURL("image/jpeg", 0.68);
+}
+
+function blockedShortcutLabel(event: KeyboardEvent): string | null {
+  if (event.key === "F12") return "F12";
+  if (event.key === "PrintScreen") return "PrintScreen";
+  const key = event.key.toUpperCase();
+  if ((event.ctrlKey || event.metaKey) && event.shiftKey && (key === "I" || key === "J" || key === "C")) {
+    return `DevTools (${key})`;
+  }
+  if ((event.ctrlKey || event.metaKey) && (key === "U" || key === "S" || key === "P")) {
+    return `Browser shortcut (${key})`;
+  }
+  return null;
+}
+
+function screenIssue(): string | null {
+  const extScreen = window.screen as Screen & { isExtended?: boolean };
+  if (extScreen.isExtended === true) return "Multiple displays detected. Disconnect secondary displays during the exam.";
+  if (!document.fullscreenElement) {
+    const narrow = window.innerWidth < window.screen.availWidth * 0.78;
+    const short = window.innerHeight < window.screen.availHeight * 0.75;
+    if (narrow || short) return "Split-screen or reduced window detected. Keep the exam window maximized.";
+  }
+  return null;
+}
+
+function formatMs(ms: number): string {
+  const total = Math.max(0, Math.ceil(ms / 1000));
+  const minutes = Math.floor(total / 60);
+  const seconds = total % 60;
+  return `${String(minutes).padStart(2, "0")}:${String(seconds).padStart(2, "0")}`;
+}
+
+function useHash(): string {
+  const [hash, setHash] = useState(window.location.hash);
+  useEffect(() => {
+    const onChange = () => setHash(window.location.hash);
+    window.addEventListener("hashchange", onChange);
+    return () => window.removeEventListener("hashchange", onChange);
+  }, []);
+  return hash;
+}
+
+export function App() {
+  const hash = useHash();
+  if (hash === "#/proctor") {
+    return (
+      <StaffGate title="Proctor console" portal="proctor">
+        <ProctorConsole />
+      </StaffGate>
+    );
+  }
+  if (hash === "#/admin") {
+    return (
+      <StaffGate title="Admin panel" portal="admin">
+        <AdminPanel />
+      </StaffGate>
+    );
+  }
+  return <CandidateRoom />;
+}
+
+function CandidateRoom() {
+  const [phase, setPhase] = useState<Phase>("start");
+  const [name, setName] = useState("");
+  const [inviteCode, setInviteCode] = useState("");
+  const [inviteInfo, setInviteInfo] = useState<InviteVerifyOut | null>(null);
+  const [inviteError, setInviteError] = useState("");
+  const [requireInvite, setRequireInvite] = useState(false);
+  const [questionCount, setQuestionCount] = useState(0);
+  const [totalQuestionCount, setTotalQuestionCount] = useState(0);
+  const [aiConfigured, setAiConfigured] = useState(false);
+  const [availableSkills, setAvailableSkills] = useState<HealthSkill[]>([]);
+  const [selectedSkill, setSelectedSkill] = useState("");
+  const [customSkillMode, setCustomSkillMode] = useState(false);
+  const [aiJob, setAiJob] = useState<AiJobStatus | null>(null);
+  const [aiTargetStep, setAiTargetStep] = useState<"check" | "exam" | null>(null);
+  const [aiReadyNote, setAiReadyNote] = useState("");
+  const [profileId, setProfileId] = useState<ProfileId>(DEFAULT_PROFILE);
+  const [consent, setConsent] = useState(false);
+  const [index, setIndex] = useState(0);
+  const [answers, setAnswers] = useState<Record<string, string>>({});
+  const [onBreak, setOnBreak] = useState(false);
+  const [fullscreenArmed, setFullscreenArmed] = useState(false);
+  const [remaining, setRemaining] = useState(profileById(DEFAULT_PROFILE).durationMs);
+  const [attemptId, setAttemptId] = useState("");
+  const [receipt, setReceipt] = useState<AttemptRecord | null>(null);
+  const [serverOk, setServerOk] = useState<boolean | null>(null);
+  const [snapshotDays, setSnapshotDays] = useState(30);
+  const [startError, setStartError] = useState("");
+  const [confirmEnd, setConfirmEnd] = useState(false);
+  const [questions, setQuestions] = useState<ExamQuestion[]>([]);
+  const [notice, setNotice] = useState("");
+  const [restoring, setRestoring] = useState(true);
+  const [restored, setRestored] = useState(false);
+  const [refFace, setRefFace] = useState<ExtractedFace | null>(null);
+  const [liveFace, setLiveFace] = useState<ExtractedFace | null>(null);
+  const [deskEvents, setDeskEvents] = useState<IntegrityEvent[]>([]);
+  const [idStatus, setIdStatus] = useState<IdentityState>("unverified");
+  const [isFullscreen, setIsFullscreen] = useState(false);
+  const [screenWarning, setScreenWarning] = useState<string | null>(null);
+  const [closedNote, setClosedNote] = useState("");
+  const [proctorPaused, setProctorPaused] = useState(false);
+  const [connectionLost, setConnectionLost] = useState(false);
+  const [desktopEnv, setDesktopEnv] = useState<DesktopEnvironment | null>(null);
+  const [closingApps, setClosingApps] = useState(false);
+
+  const anchorRef = useRef({ perf: 0, remaining: profileById(DEFAULT_PROFILE).durationMs });
+  const submitted = useRef(false);
+  const posted = useRef(new Set<string>());
+  const attemptRef = useRef("");
+  const indexRef = useRef(0);
+  const examVideoRef = useRef<HTMLVideoElement | null>(null);
+  const mismatchStreakRef = useRef(0);
+  const recheckBusyRef = useRef(false);
+  const wasMissingRef = useRef(false);
+  const screenFlaggedRef = useRef<string | null>(null);
+  const lastBannerRef = useRef<string | null>(null);
+  const lastAppFlagRef = useRef(0);
+  const lastProctorMsgAtRef = useRef<string | null>(null);
+  const pendingVerifyRef = useRef<VerifiedIdentity | undefined>(undefined);
+  const offlineStreakRef = useRef(0);
+  const syncQueueRef = useRef<EventSyncQueue | null>(null);
+
+  const desktop = useMemo(() => desktopBridge(), []);
+  const profile = profileById(profileId);
+  const active = phase === "check" || phase === "rules" || phase === "verify" || phase === "exam";
+  const { metrics, frame, events, attach, reset } = useMonitor(
+    active,
+    profile.id,
+    phase === "exam" ? "exam" : "check",
+    onBreak,
+    fullscreenArmed,
+  );
+  const metricsRef = useRef(metrics);
+  metricsRef.current = metrics;
+  attemptRef.current = attemptId;
+  indexRef.current = index;
+
+  const attachExamVideo = useCallback(
+    (node: HTMLVideoElement | null) => {
+      examVideoRef.current = node;
+      attach(node);
+    },
+    [attach],
+  );
+
+  const sendQueuedEvent = useCallback((id: string, payload: QueuedEvent) => {
+    if (!syncQueueRef.current || syncQueueRef.current["attemptId"] !== id) {
+      syncQueueRef.current = new EventSyncQueue(id);
+    }
+    syncQueueRef.current.enqueue(payload);
+    void syncQueueRef.current.flush((item) => postEvent(id, item));
+  }, []);
+
+  const postDesk = useCallback((signal: string, level: string, message: string, detail: string, shot?: string) => {
+    const id = attemptRef.current;
+    if (!id) return;
+    setDeskEvents((prev) => [...prev, { signal, level }]);
+    const wall = Date.now();
+    const capturedShot = shot ?? ((level === "flag" || level === "live") ? snapVideoFrame(examVideoRef.current) : undefined);
+    sendQueuedEvent(id, {
+      id: `${signal}-${wall}-${Math.random().toString(16).slice(2, 6)}`,
+      signal,
+      level,
+      message,
+      detail,
+      at: performance.now(),
+      wall,
+      shot: capturedShot,
+    });
+    if (level !== "log") setNotice(message);
+  }, [sendQueuedEvent]);
+
+  const refreshHealth = useCallback(() => {
+    return checkServer()
+      .then((health) => {
+        setServerOk(true);
+        setSnapshotDays(health.snapshotDays);
+        setRequireInvite(Boolean(health.requireInvite));
+        setQuestionCount(health.questionCount ?? 0);
+        setTotalQuestionCount(health.totalQuestionCount ?? health.questionCount ?? 0);
+        setAiConfigured(Boolean(health.aiConfigured));
+        setAvailableSkills(health.skills ?? []);
+      })
+      .catch(() => setServerOk(false));
+  }, []);
+
+  useEffect(() => {
+    void refreshHealth();
+  }, [phase, refreshHealth]);
+
+  useEffect(() => {
+    const saved = localStorage.getItem(ATTEMPT_KEY);
+    if (!saved) {
+      setRestoring(false);
+      return;
+    }
+    Promise.all([getAttempt(saved), attemptQuestions(saved).catch(() => [])])
+      .then(([record, qs]) => {
+        const pid = (record.profileId as ProfileId) || DEFAULT_PROFILE;
+        setProfileId(pid);
+        setName(record.candidateName);
+        setAttemptId(record.id);
+        setAnswers(record.answers ?? {});
+        setQuestions(qs);
+        syncQueueRef.current = new EventSyncQueue(record.id);
+        if (record.status === "in_progress" && record.remainingMs > 0) {
+          anchorRef.current = { perf: performance.now(), remaining: record.remainingMs };
+          setRemaining(record.remainingMs);
+          setDeskEvents(record.events ?? []);
+          setProctorPaused(Boolean(record.pausedByProctor));
+          setIdStatus("unverified");
+          setPhase("exam");
+          setRestored(true);
+          return;
+        }
+        submitted.current = true;
+        if (record.terminatedReason) setClosedNote(`Terminated by proctor: ${record.terminatedReason}`);
+        setReceipt(record);
+        setPhase("done");
+      })
+      .catch(() => {
+        localStorage.removeItem(ATTEMPT_KEY);
+        setCandidateToken("");
+      })
+      .finally(() => setRestoring(false));
+  }, []);
+
+  useEffect(() => {
+    if (phase === "start") setRemaining(profile.durationMs);
+  }, [phase, profile.durationMs]);
+
+  useEffect(() => {
+    if (phase !== "exam" || !attemptId) return;
+    const pull = async () => {
+      try {
+        if (syncQueueRef.current) {
+          await syncQueueRef.current.flush((item) => postEvent(attemptId, item));
+        }
+        const record = await heartbeatAttempt(attemptId);
+        offlineStreakRef.current = 0;
+        setConnectionLost(false);
+        if (record.status !== "in_progress") {
+          submitted.current = true;
+          if (record.terminatedReason) {
+            setClosedNote(`Sitting terminated by proctor: ${record.terminatedReason}`);
+          }
+          setReceipt(record);
+          setPhase("done");
+          return;
+        }
+        setProctorPaused(Boolean(record.pausedByProctor));
+        if (record.proctorMessage && record.proctorMessageAt !== lastProctorMsgAtRef.current) {
+          lastProctorMsgAtRef.current = record.proctorMessageAt ?? null;
+          setNotice(`Proctor message: ${record.proctorMessage}`);
+          playAlertChime(true);
+        }
+        anchorRef.current = { perf: performance.now(), remaining: record.remainingMs };
+        setRemaining(record.remainingMs);
+      } catch {
+        offlineStreakRef.current += 1;
+        if (offlineStreakRef.current >= 4) {
+          setConnectionLost(true);
+        }
+      }
+    };
+    const id = window.setInterval(() => void pull(), 3_000);
+    return () => window.clearInterval(id);
+  }, [phase, attemptId]);
+
+  const faceHold = Boolean(frame?.banner?.startsWith("Face not in frame") || frame?.banner?.startsWith("Exam paused"));
+  const fullscreenLock = phase === "exam" && !desktop && fullscreenArmed && !isFullscreen && !onBreak;
+  const clockPaused = phase === "exam" && (Boolean(frame?.pause) || faceHold || proctorPaused || connectionLost) && !onBreak;
+  const uiLocked = clockPaused || fullscreenLock;
+
+  useEffect(() => {
+    if (phase !== "exam") return;
+    const id = window.setInterval(() => {
+      if (clockPaused) return;
+      const left = anchorRef.current.remaining - (performance.now() - anchorRef.current.perf);
+      setRemaining(Math.max(0, left));
+    }, 250);
+    return () => window.clearInterval(id);
+  }, [phase, clockPaused]);
+
+  useEffect(() => {
+    if (!attemptId || phase !== "exam") return;
+    const handle = window.setTimeout(() => {
+      void saveAnswers(attemptId, answers).catch(() => undefined);
+    }, 400);
+    return () => window.clearTimeout(handle);
+  }, [answers, attemptId, phase]);
+
+  useEffect(() => {
+    if (!attemptId) return;
+    for (const event of events) {
+      if (posted.current.has(event.id)) continue;
+      posted.current.add(event.id);
+      sendQueuedEvent(attemptId, {
+        id: event.id,
+        signal: event.signal,
+        level: event.level,
+        message: event.message,
+        detail: event.detail,
+        at: event.at,
+        wall: event.wall,
+        shot: event.shot,
+      });
+    }
+  }, [events, attemptId, sendQueuedEvent]);
+
+  useEffect(() => {
+    if (phase !== "exam") return;
+    const blockedUntil: Record<string, number> = {};
+    const stop = (signal: string, message: string) => (event: Event) => {
+      event.preventDefault();
+      const now = Date.now();
+      if ((blockedUntil[signal] ?? 0) > now) return;
+      blockedUntil[signal] = now + 2000;
+      postDesk(signal, "flag", message, `Question ${indexRef.current + 1}. The exam blocked the action.`);
+    };
+    const onCopy = stop("copy_blocked", "Copy is not allowed during the exam.");
+    const onCut = stop("cut_blocked", "Cut is not allowed during the exam.");
+    const onPaste = stop("paste_blocked", "Paste is not allowed during the exam.");
+    const onMenu = stop("right_click", "Right-click is not allowed during the exam.");
+    const onKeyDown = (event: KeyboardEvent) => {
+      const label = blockedShortcutLabel(event);
+      if (!label) return;
+      event.preventDefault();
+      const now = Date.now();
+      if ((blockedUntil[label] ?? 0) > now) return;
+      blockedUntil[label] = now + 2000;
+      postDesk("shortcut_blocked", "flag", "Restricted keyboard shortcut blocked.", `Question ${indexRef.current + 1}. Blocked ${label}.`);
+    };
+    document.addEventListener("copy", onCopy);
+    document.addEventListener("cut", onCut);
+    document.addEventListener("paste", onPaste);
+    document.addEventListener("contextmenu", onMenu);
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => {
+      document.removeEventListener("copy", onCopy);
+      document.removeEventListener("cut", onCut);
+      document.removeEventListener("paste", onPaste);
+      document.removeEventListener("contextmenu", onMenu);
+      window.removeEventListener("keydown", onKeyDown, true);
+    };
+  }, [phase, postDesk]);
+
+  useEffect(() => {
+    if (phase !== "exam") {
+      setIsFullscreen(false);
+      setScreenWarning(null);
+      screenFlaggedRef.current = null;
+      return;
+    }
+    const syncScreen = () => {
+      setIsFullscreen(document.fullscreenElement !== null);
+      const issue = screenIssue();
+      setScreenWarning(issue);
+      if (issue && screenFlaggedRef.current !== issue) {
+        screenFlaggedRef.current = issue;
+        postDesk("screen_violation", "flag", issue, issue);
+      } else if (!issue) {
+        screenFlaggedRef.current = null;
+      }
+    };
+    syncScreen();
+    document.addEventListener("fullscreenchange", syncScreen);
+    window.addEventListener("resize", syncScreen);
+    const id = window.setInterval(syncScreen, 5_000);
+    return () => {
+      document.removeEventListener("fullscreenchange", syncScreen);
+      window.removeEventListener("resize", syncScreen);
+      window.clearInterval(id);
+    };
+  }, [phase, postDesk]);
+
+  const refreshDesktopEnv = useCallback(async () => {
+    if (!desktop) return;
+    const env = await desktop.scanEnvironment().catch(() => null);
+    if (env) setDesktopEnv(env);
+  }, [desktop]);
+
+  useEffect(() => {
+    if (!desktop || (phase !== "check" && phase !== "exam")) return;
+    void refreshDesktopEnv();
+    if (phase === "check") {
+      const checkTimer = window.setInterval(() => {
+        void refreshDesktopEnv();
+      }, 3_000);
+      return () => window.clearInterval(checkTimer);
+    }
+
+    void desktop.setExamLock(true).catch(() => undefined);
+    const unlistenBlur = desktop.onFocusLost(() => {
+      postDesk("left_exam", "flag", "Return to the exam to continue.", "Desktop focus moved outside the locked exam window.");
+    });
+
+    const id = window.setInterval(() => {
+      void desktop.scanEnvironment().then((env) => {
+        setDesktopEnv(env);
+        if (env.prohibitedApps.length > 0) {
+          const names = env.prohibitedApps.map((appItem) => appItem.label).join(", ");
+          if (env.isPackaged) {
+            void desktop.closeAllBackgroundApps().then((res) => {
+              setDesktopEnv((prev) => (prev ? { ...prev, prohibitedApps: res.remaining } : prev));
+            }).catch(() => undefined);
+          }
+          if (Date.now() - lastAppFlagRef.current > 15_000) {
+            lastAppFlagRef.current = Date.now();
+            postDesk(
+              "background_app",
+              "flag",
+              env.isPackaged ? `Closed background app: ${names}` : `Close background app: ${names}`,
+              `Unauthorized background application detected: ${names}.`,
+            );
+          }
+        }
+        if (env.displayCount > 1) {
+          const msg = `Multiple displays detected (${env.displayCount}). Disconnect secondary monitors.`;
+          setScreenWarning(msg);
+          if (screenFlaggedRef.current !== msg) {
+            screenFlaggedRef.current = msg;
+            postDesk("screen_violation", "flag", msg, msg);
+          }
+        }
+      }).catch(() => undefined);
+    }, BG_SCAN_MS);
+
+    return () => {
+      unlistenBlur();
+      window.clearInterval(id);
+      void desktop.setExamLock(false).catch(() => undefined);
+    };
+  }, [desktop, phase, refreshDesktopEnv, postDesk]);
+
+  useEffect(() => {
+    if ((phase !== "check" && phase !== "rules") || !metrics.ready) return;
+    const id = window.setTimeout(() => {
+      void loadFaceModels().catch(() => undefined);
+    }, 300);
+    return () => window.clearTimeout(id);
+  }, [phase, metrics.ready]);
+
+  useEffect(() => {
+    if (phase !== "exam") return;
+    const check = (reason: string) => {
+      const live = metricsRef.current;
+      if (!live.ready && !live.error) return;
+      const ok = live.camera && live.microphone;
+      postDesk(
+        "device_check",
+        ok ? "log" : "flag",
+        ok ? "Camera and microphone checked." : "Camera or microphone failed the check.",
+        `${reason}. Camera ${live.camera ? "on" : "off"}. Microphone ${live.microphone ? "on" : "off"}.`,
+      );
+    };
+    check(`Question ${index + 1}`);
+    const id = window.setInterval(() => check("Scheduled check"), CHECK_MS);
+    return () => window.clearInterval(id);
+  }, [phase, index, postDesk, metrics.ready]);
+
+  useEffect(() => {
+    if (!notice) return;
+    const id = window.setTimeout(() => setNotice(""), 4500);
+    return () => window.clearTimeout(id);
+  }, [notice]);
+
+  const finish = useCallback(async (note = "") => {
+    if (submitted.current) return;
+    submitted.current = true;
+    setClosedNote(note);
+    setOnBreak(false);
+    setConfirmEnd(false);
+    if (attemptId) {
+      try {
+        if (syncQueueRef.current) {
+          await syncQueueRef.current.flush((item) => postEvent(attemptId, item));
+        }
+        await saveAnswers(attemptId, answers).catch(() => undefined);
+        setReceipt(await submitAttempt(attemptId, answers));
+        syncQueueRef.current?.clear();
+      } catch {
+        setReceipt(null);
+      }
+    }
+    setPhase("done");
+    if (desktop) void desktop.setExamLock(false).catch(() => undefined);
+    if (document.fullscreenElement) void document.exitFullscreen().catch(() => undefined);
+  }, [attemptId, answers, desktop]);
+
+  useEffect(() => {
+    if (phase === "exam" && remaining <= 0 && !clockPaused) void finish();
+  }, [phase, remaining, finish, clockPaused]);
+
+  const runIdentityRecheck = useCallback(async () => {
+    if (phase !== "exam" || !refFace || !examVideoRef.current || recheckBusyRef.current || submitted.current) return;
+    const live = metricsRef.current;
+    if (!live.ready || !live.camera || live.faceCount !== 1 || isLookingAway(live.yawDeg, live.pitchDeg)) return;
+    recheckBusyRef.current = true;
+    try {
+      const captured = await captureLiveFace(examVideoRef.current);
+      if (submitted.current) return;
+      const result = compareFaceEmbeddings(refFace, captured);
+      if (result.matched) {
+        mismatchStreakRef.current = 0;
+        setIdStatus("verified");
+        return;
+      }
+      mismatchStreakRef.current += 1;
+      if (mismatchStreakRef.current >= 2 || result.distance >= 0.65) {
+        setIdStatus("mismatch");
+        postDesk(
+          "identity_mismatch",
+          "flag",
+          "Live camera face does not match your verified ID photo.",
+          `Continuous identity check mismatch (${result.confidence}% match, distance ${result.distance.toFixed(3)}).`,
+          captured.shotUrl,
+        );
+      } else {
+        window.setTimeout(() => {
+          void runIdentityRecheck();
+        }, 1_500);
+      }
+    } catch {
+      // Transient blur or frame change: next interval retries cleanly.
+    } finally {
+      recheckBusyRef.current = false;
+    }
+  }, [phase, refFace, postDesk]);
+
+  useEffect(() => {
+    if (phase !== "exam" || !refFace) return;
+    const id = window.setInterval(() => {
+      if (!onBreak && !proctorPaused) void runIdentityRecheck();
+    }, ID_RECHECK_MS);
+    return () => window.clearInterval(id);
+  }, [phase, refFace, onBreak, proctorPaused, runIdentityRecheck]);
+
+  useEffect(() => {
+    if (phase !== "exam" || !refFace) return;
+    if (metrics.faceCount === 0) {
+      wasMissingRef.current = true;
+      return;
+    }
+    if (wasMissingRef.current && metrics.faceCount === 1 && !isLookingAway(metrics.yawDeg, metrics.pitchDeg)) {
+      wasMissingRef.current = false;
+      const id = window.setTimeout(() => {
+        void runIdentityRecheck();
+      }, 900);
+      return () => window.clearTimeout(id);
+    }
+  }, [phase, refFace, metrics.faceCount, metrics.yawDeg, metrics.pitchDeg, runIdentityRecheck]);
+
+  const integrity = evaluateIntegrity([...events, ...deskEvents]);
+
+  useEffect(() => {
+    if (phase !== "exam" || submitted.current) return;
+    if (!Number.isFinite(profile.maxStrikes) || integrity.strikes < profile.maxStrikes) return;
+    postDesk(
+      "exam_locked",
+      "flag",
+      "Violation limit reached. Closing exam.",
+      `Reached ${integrity.strikes} of ${profile.maxStrikes} allowed integrity flags.`,
+    );
+    void finish(`The exam closed automatically after reaching the limit of ${profile.maxStrikes} integrity flags.`);
+  }, [phase, integrity.strikes, profile.maxStrikes, postDesk, finish]);
+
+  async function applyInviteCode(rawCode?: string) {
+    const code = (rawCode ?? inviteCode).trim().toUpperCase();
+    setInviteError("");
+    if (!code) {
+      setInviteInfo(null);
+      setProfileId(DEFAULT_PROFILE);
+      return true;
+    }
+    try {
+      const info = await verifyInvite(code);
+      setInviteInfo(info);
+      setProfileId(info.profileId);
+      if (info.skill) setSelectedSkill(info.skill);
+      if (info.candidateName) setName(info.candidateName);
+      setRefFace(null);
+      return true;
+    } catch (error) {
+      setInviteInfo(null);
+      setInviteError(error instanceof Error ? error.message : "Invalid invite code.");
+      return false;
+    }
+  }
+
+  async function handleCheckInContinue() {
+    setInviteError("");
+    setAiReadyNote("");
+    if (inviteCode.trim() && (!inviteInfo || inviteInfo.code !== inviteCode.trim().toUpperCase())) {
+      const ok = await applyInviteCode();
+      if (!ok) return;
+    }
+    if (requireInvite && !inviteInfo) {
+      setInviteError("A valid invite code is required before continuing.");
+      return;
+    }
+    const targetSkill = (inviteInfo?.skill ?? selectedSkill).trim();
+    if (!targetSkill) {
+      if (questionCount > 0) {
+        setPhase("check");
+      } else {
+        setInviteError("Select or type a skill (for example: SQL, Python, Java) to prepare questions.");
+      }
+      return;
+    }
+
+    const match = availableSkills.find((s) => s.skill.toLowerCase() === targetSkill.toLowerCase());
+    if (match && match.count > 0) {
+      setPhase("check");
+      return;
+    }
+
+    try {
+      const prep = await prepareSkill(targetSkill, 1);
+      if (prep.status === "ready") {
+        await refreshHealth();
+        setPhase("check");
+        return;
+      }
+      setAiTargetStep("check");
+      setAiJob(prep);
+    } catch (error) {
+      setInviteError(error instanceof Error ? error.message : `Could not prepare questions for ${targetSkill}.`);
+    }
+  }
+
+  async function beginExam(verified?: VerifiedIdentity) {
+    setStartError("");
+    pendingVerifyRef.current = verified;
+    const effectiveSkill = (inviteInfo?.skill ?? selectedSkill).trim();
+    const fsRequest = !desktop && document.documentElement.requestFullscreen
+      ? document.documentElement.requestFullscreen().catch(() => undefined)
+      : Promise.resolve();
+    try {
+      const created = await createAttempt({
+        candidateName: name.trim(),
+        profileId: profile.id,
+        skill: effectiveSkill || undefined,
+        examTitle: EXAM_TITLE,
+        durationMs: profile.durationMs,
+        inviteCode: inviteInfo?.code,
+      });
+      if (created.candidateToken) {
+        setCandidateToken(created.candidateToken);
+      }
+      const loadedQuestions = await attemptQuestions(created.id);
+      syncQueueRef.current = new EventSyncQueue(created.id);
+      if (verified?.result.matched) {
+        const now = Date.now();
+        sendQueuedEvent(created.id, {
+          id: `identity_reference-${now}`,
+          signal: "identity_reference",
+          level: "log",
+          message: "Reference ID photo uploaded.",
+          detail: inviteInfo?.hasRefShot
+            ? "Administrator pre-registered reference photo used for verification."
+            : "Uploaded reference photo used for identity verification.",
+          at: 0,
+          wall: now,
+          shot: verified.refShot,
+        });
+        sendQueuedEvent(created.id, {
+          id: `identity_verified-${now + 1}`,
+          signal: "identity_verified",
+          level: "log",
+          message: "Identity photo verified.",
+          detail: `Reference and live photo matched (${verified.result.confidence}% match, distance ${verified.result.distance.toFixed(3)}).`,
+          at: 0,
+          wall: now + 1,
+          shot: verified.liveShot,
+        });
+      }
+      submitted.current = false;
+      posted.current = new Set();
+      mismatchStreakRef.current = 0;
+      wasMissingRef.current = false;
+      screenFlaggedRef.current = null;
+      offlineStreakRef.current = 0;
+      lastProctorMsgAtRef.current = null;
+      anchorRef.current = { perf: performance.now(), remaining: created.remainingMs };
+      setRemaining(created.remainingMs);
+      setAttemptId(created.id);
+      localStorage.setItem(ATTEMPT_KEY, created.id);
+      setQuestions(loadedQuestions);
+      setIndex(0);
+      setAnswers({});
+      setDeskEvents([]);
+      setClosedNote("");
+      setProctorPaused(false);
+      setConnectionLost(false);
+      setIdStatus(verified?.result.matched ? "verified" : "unverified");
+      setOnBreak(false);
+      setReceipt(null);
+      setNotice("");
+      setRestored(false);
+      setPhase("exam");
+      await Promise.race([
+        fsRequest,
+        new Promise<void>((resolve) => window.setTimeout(resolve, 600)),
+      ]);
+      const armed = !desktop && document.fullscreenElement !== null;
+      setFullscreenArmed(armed);
+      setIsFullscreen(Boolean(desktop) || armed);
+      if (desktop) {
+        if (desktopEnv?.isPackaged) {
+          await desktop.closeAllBackgroundApps().catch(() => undefined);
+        }
+        void desktop.setExamLock(true).catch(() => undefined);
+      }
+    } catch (error) {
+      if (document.fullscreenElement) void document.exitFullscreen().catch(() => undefined);
+      const msg =
+        error instanceof Error && error.message
+          ? error.message
+          : "The session server did not open this exam. Start the Python server, then try again.";
+      if (effectiveSkill && /assigned|no questions found/i.test(msg)) {
+        try {
+          const prep = await prepareSkill(effectiveSkill, 1);
+          if (prep.status === "processing") {
+            setAiTargetStep("exam");
+            setAiJob(prep);
+            return;
+          }
+          if (prep.status === "ready") {
+            void beginExam(verified);
+            return;
+          }
+        } catch (prepErr) {
+          setStartError(prepErr instanceof Error ? prepErr.message : msg);
+          return;
+        }
+      }
+      setStartError(msg);
+    }
+  }
+
+  useEffect(() => {
+    if (!aiJob || aiJob.status !== "processing" || !aiJob.jobId) return;
+    let stopped = false;
+    const jobId = aiJob.jobId;
+    const timer = window.setInterval(() => {
+      void getSkillJob(jobId)
+        .then((next) => {
+          if (stopped) return;
+          if (next.status === "processing") {
+            setAiJob(next);
+            return;
+          }
+          window.clearInterval(timer);
+          if (next.status === "completed") {
+            void refreshHealth().then(() => {
+              if (stopped) return;
+              const target = aiTargetStep;
+              setAiJob(null);
+              setAiTargetStep(null);
+              setAiReadyNote(`Prepared ${next.generatedCount ?? next.availableCount} fresh ${next.skill} question(s) in database.`);
+              if (target === "check") setPhase("check");
+              else if (target === "exam") void beginExam(pendingVerifyRef.current);
+            });
+            return;
+          }
+          setAiJob(null);
+          setAiTargetStep(null);
+          const errText = next.error || next.message || "AI question generation failed.";
+          if (aiTargetStep === "exam") setStartError(errText);
+          else setInviteError(errText);
+        })
+        .catch(() => undefined);
+    }, 1200);
+    return () => {
+      stopped = true;
+      window.clearInterval(timer);
+    };
+  }, [aiJob, aiTargetStep, refreshHealth]);
+
+  function restart() {
+    submitted.current = false;
+    mismatchStreakRef.current = 0;
+    wasMissingRef.current = false;
+    screenFlaggedRef.current = null;
+    offlineStreakRef.current = 0;
+    lastProctorMsgAtRef.current = null;
+    syncQueueRef.current?.clear();
+    localStorage.removeItem(ATTEMPT_KEY);
+    setCandidateToken("");
+    setAnswers({});
+    setQuestions([]);
+    setDeskEvents([]);
+    setClosedNote("");
+    setProctorPaused(false);
+    setConnectionLost(false);
+    setIdStatus("unverified");
+    setInviteCode("");
+    setInviteInfo(null);
+    setInviteError("");
+    setSelectedSkill("");
+    setCustomSkillMode(false);
+    setAiJob(null);
+    setAiTargetStep(null);
+    setAiReadyNote("");
+    pendingVerifyRef.current = undefined;
+    setProfileId(DEFAULT_PROFILE);
+    setIndex(0);
+    setOnBreak(false);
+    setConsent(false);
+    setFullscreenArmed(false);
+    setIsFullscreen(false);
+    setScreenWarning(null);
+    setAttemptId("");
+    setReceipt(null);
+    setConfirmEnd(false);
+    setNotice("");
+    setRestored(false);
+    setRefFace(null);
+    setLiveFace(null);
+    setPhase("start");
+    if (desktop) void desktop.setExamLock(false).catch(() => undefined);
+    reset();
+  }
+
+  const question = questions[index];
+  const headCentered = metrics.faceCount === 1 && !isLookingAway(metrics.yawDeg, metrics.pitchDeg);
+  const checkWarning =
+    metrics.ready && metrics.camera
+      ? metrics.virtualCamera
+        ? "Virtual camera"
+        : metrics.lightingIssue
+          ? "Check lighting"
+          : metrics.faceCount >= 2
+            ? "Extra face"
+            : metrics.faceCount === 1 && !headCentered
+              ? "Look at screen"
+              : null
+      : null;
+  const dockWarning =
+    metrics.ready && metrics.camera && !onBreak
+      ? metrics.virtualCamera
+        ? "Virtual cam"
+        : metrics.prohibitedObject
+          ? metrics.prohibitedObject
+          : metrics.faceCount === 0
+            ? "No face"
+            : metrics.faceCount >= 2
+              ? "Extra face"
+              : !headCentered
+                ? "Look at screen"
+                : metrics.gazeAway
+                  ? "Eyes away"
+                  : null
+      : null;
+  const engineBanner = onBreak
+    ? "Break started. The server clock keeps running. Continue when you are back in frame."
+    : proctorPaused
+      ? "Exam paused by the live proctor. Please wait for the proctor to resume."
+      : connectionLost
+        ? "Connection lost — reconnecting to the session server..."
+        : frame?.banner ?? null;
+  const banner = phase === "exam" ? (clockPaused ? engineBanner : notice || engineBanner || screenWarning) : null;
+  const paused = Boolean(frame?.pause) || onBreak || proctorPaused || connectionLost;
+
+  useEffect(() => {
+    if (phase !== "exam" || onBreak) {
+      lastBannerRef.current = null;
+      return;
+    }
+    if (banner && banner !== lastBannerRef.current) {
+      playAlertChime(Boolean(frame?.status === "flagged" || frame?.status === "paused" || notice || proctorPaused));
+    }
+    lastBannerRef.current = banner;
+  }, [phase, onBreak, banner, frame?.status, notice, proctorPaused]);
+
+  if (restoring) {
+    return (
+      <div className="kiosk">
+        <section className="sheet">
+          <p className="sheet-body">Restoring your exam.</p>
+        </section>
+      </div>
+    );
+  }
+
+  if (phase === "exam" && questions.length === 0) {
+    return (
+      <div className="kiosk">
+        <section className="sheet">
+          <p className="sheet-body">Loading the exam questions.</p>
+        </section>
+      </div>
+    );
+  }
+
+  if (phase === "exam" && question) {
+    return (
+      <div className="exam-shell">
+        <header className="exam-bar">
+          <div>
+            <p className="mark">Proctor Assessment</p>
+            <strong>{EXAM_TITLE}</strong>
+            <p className="exam-id">{name.trim()} · {attemptId} · {profile.label}</p>
+          </div>
+          <div className={`hud-pill risk-${integrity.riskLevel}`} aria-label={`Integrity score ${integrity.trustScore} percent`}>
+            <span>Trust {integrity.trustScore}%</span>
+            <strong>
+              Flags {integrity.strikes}
+              {Number.isFinite(profile.maxStrikes) ? `/${profile.maxStrikes}` : ""}
+            </strong>
+          </div>
+          <div className="timer-box" role="timer" aria-live="polite" aria-atomic="true" aria-label={`${clockPaused ? "Paused" : "Time left"} ${formatMs(remaining)}`}>
+            <small>{clockPaused ? "Paused" : "Time left"}</small>
+            {formatMs(remaining)}
+          </div>
+        </header>
+        {restored ? <p className="alert" role="status">Your sitting was restored. The time left comes from the server.</p> : null}
+        {banner ? (
+          <p className={paused && !onBreak && !notice ? "alert paused" : "alert"} role="status" aria-live="assertive">
+            {banner}
+          </p>
+        ) : null}
+        <div className={uiLocked ? "exam-body locked" : "exam-body"} aria-disabled={uiLocked || undefined}>
+          {fullscreenLock ? (
+            <div className="fs-lock" role="dialog" aria-modal="true" aria-label="Fullscreen required">
+              <div className="fs-card">
+                <h2>Fullscreen required</h2>
+                <p>You exited fullscreen mode. Return to fullscreen to continue answering questions.</p>
+                <button
+                  type="button"
+                  className="primary"
+                  onClick={() => {
+                    void document.documentElement.requestFullscreen().catch(() => undefined);
+                  }}
+                >
+                  Re-enter fullscreen
+                </button>
+              </div>
+            </div>
+          ) : null}
+          <aside className="palette">
+            <h2>Questions</h2>
+            <div
+              className="palette-grid"
+              role="group"
+              aria-label="Questions"
+              onKeyDown={(event) => {
+                if (uiLocked) return;
+                const next = event.key === "ArrowRight" || event.key === "ArrowDown"
+                  ? Math.min(questions.length - 1, index + 1)
+                  : event.key === "ArrowLeft" || event.key === "ArrowUp"
+                    ? Math.max(0, index - 1)
+                    : null;
+                if (next === null || next === index) return;
+                event.preventDefault();
+                setIndex(next);
+                const buttons = event.currentTarget.querySelectorAll("button");
+                buttons[next]?.focus();
+              }}
+            >
+              {questions.map((item, itemIndex) => {
+                const answered = (answers[item.id] ?? "").trim().length > 0;
+                const current = itemIndex === index;
+                return (
+                  <button
+                    key={item.id}
+                    type="button"
+                    className={`qkey${answered ? " answered" : ""}${current ? " current" : ""}`}
+                    aria-current={current ? "true" : undefined}
+                    aria-label={`Question ${itemIndex + 1}${answered ? ", answered" : ", not answered"}`}
+                    disabled={uiLocked}
+                    onClick={() => setIndex(itemIndex)}
+                  >
+                    {itemIndex + 1}
+                  </button>
+                );
+              })}
+            </div>
+          </aside>
+          <section className="paper">
+            <p className="q-label">Question {index + 1} of {questions.length}</p>
+            <h2 className="stem">{question.prompt}</h2>
+            {question.kind === "choice" ? (
+              <div role="group" aria-label="Answer">
+                {question.options.map((option, optIdx) => {
+                  const selected = answers[question.id] === option.id;
+                  const displayLetter = String.fromCharCode(65 + optIdx);
+                  return (
+                    <button
+                      key={option.id}
+                      type="button"
+                      className={selected ? "option selected" : "option"}
+                      aria-pressed={selected}
+                      disabled={uiLocked}
+                      onClick={() => setAnswers((prev) => ({ ...prev, [question.id]: option.id }))}
+                    >
+                      <span className="letter">{displayLetter}</span>
+                      <span>{option.label}</span>
+                    </button>
+                  );
+                })}
+              </div>
+            ) : (
+              <textarea
+                aria-label="Written response"
+                value={answers[question.id] ?? ""}
+                disabled={uiLocked}
+                onChange={(event) => setAnswers((prev) => ({ ...prev, [question.id]: event.target.value }))}
+              />
+            )}
+          </section>
+          <aside className="live-col">
+            <div className="dock-stack">
+              <Camera attach={attachExamVideo} dock camera={metrics.camera} microphone={metrics.microphone} warning={dockWarning} />
+              <ul className="hud-list" aria-label="Proctoring status">
+                <li>
+                  <span>Camera</span>
+                  <strong className={metrics.camera && !metrics.virtualCamera ? "pass" : "wait"}>
+                    {metrics.virtualCamera ? "Virtual" : metrics.camera ? "Live" : "Off"}
+                  </strong>
+                </li>
+                <li>
+                  <span>Microphone</span>
+                  <strong className={metrics.microphone ? "pass" : "wait"}>{metrics.microphone ? "Live" : "Off"}</strong>
+                </li>
+                <li>
+                  <span>Gaze & Pose</span>
+                  <strong className={headCentered && !metrics.gazeAway ? "pass" : "wait"}>
+                    {metrics.faceCount === 0 ? "Missing" : !headCentered ? "Turned" : metrics.gazeAway ? "Off-screen" : "On screen"}
+                  </strong>
+                </li>
+                <li>
+                  <span>Identity</span>
+                  <strong className={idStatus === "verified" ? "pass" : idStatus === "mismatch" ? "fail-text" : "wait"}>
+                    {idStatus === "verified" ? "Verified" : idStatus === "mismatch" ? "Mismatch" : "Pending"}
+                  </strong>
+                </li>
+                <li>
+                  <span>Screen</span>
+                  <strong className={!screenWarning ? "pass" : "wait"}>
+                    {screenWarning ? "Check" : desktop ? "Kiosk Lock" : isFullscreen ? "Fullscreen" : "Active"}
+                  </strong>
+                </li>
+              </ul>
+            </div>
+          </aside>
+        </div>
+        <footer className="exam-foot">
+          <span>Question {index + 1} of {questions.length}</span>
+          {confirmEnd ? (
+            <div className="confirm">
+              <span>Submit this exam?</span>
+              <button type="button" className="quiet" disabled={uiLocked} onClick={() => setConfirmEnd(false)}>Return</button>
+              <button type="button" className="danger" disabled={uiLocked} onClick={() => void finish()}>Submit</button>
+            </div>
+          ) : (
+            <div className="actions">
+              <button type="button" className="quiet" disabled={uiLocked || index === 0} onClick={() => setIndex((value) => value - 1)}>Previous</button>
+              <button type="button" className="quiet" disabled={uiLocked || index === questions.length - 1} onClick={() => setIndex((value) => value + 1)}>Next</button>
+              {profile.allowBreak ? (
+                <button type="button" className="quiet" disabled={uiLocked} onClick={() => setOnBreak((value) => !value)}>
+                  {onBreak ? "Continue" : "Break"}
+                </button>
+              ) : null}
+              <button type="button" className="primary" disabled={uiLocked} onClick={() => setConfirmEnd(true)}>End exam</button>
+            </div>
+          )}
+        </footer>
+      </div>
+    );
+  }
+
+  return (
+    <div className="kiosk">
+      <section className="sheet">
+        <header className="sheet-head">
+          <div>
+            <p className="mark">Proctor Assessment</p>
+            <h1>{EXAM_TITLE}</h1>
+          </div>
+          <p>
+            {(selectedSkill
+              ? availableSkills.find((s) => s.skill.toLowerCase() === selectedSkill.toLowerCase())?.count ?? questionCount
+              : questionCount) || "…"}{" "}
+            items · {formatMs(profile.durationMs)} · {profile.label}
+            {selectedSkill ? ` · ${selectedSkill}` : ""}
+          </p>
+        </header>
+        <div className="steps">
+          <span className={phase === "start" ? "on" : undefined}>1 Check-in</span>
+          <span className={phase === "check" ? "on" : undefined}>2 Equipment</span>
+          <span className={phase === "rules" ? "on" : undefined}>3 Rules</span>
+          <span className={phase === "verify" ? "on" : undefined}>4 Identity</span>
+          <span>5 Exam</span>
+        </div>
+        <div className="sheet-body">
+          {phase === "start" ? (
+            <>
+              <label className="field">
+                <span>Candidate name</span>
+                <input
+                  type="text"
+                  value={name}
+                  maxLength={80}
+                  disabled={Boolean(inviteInfo?.candidateName)}
+                  onChange={(event) => setName(event.target.value)}
+                />
+              </label>
+              <div className="invite-row">
+                <label className="field">
+                  <span>{requireInvite ? "Invite code (required)" : "Invite code (optional)"}</span>
+                  <input
+                    type="text"
+                    placeholder="e.g. PA-1A2B-3C4D"
+                    value={inviteCode}
+                    maxLength={24}
+                    onChange={(event) => {
+                      setInviteCode(event.target.value.toUpperCase());
+                      setInviteError("");
+                      if (!event.target.value.trim()) {
+                        setInviteInfo(null);
+                        setProfileId(DEFAULT_PROFILE);
+                      }
+                    }}
+                  />
+                </label>
+                <button
+                  type="button"
+                  className="quiet"
+                  disabled={!inviteCode.trim() || serverOk !== true}
+                  onClick={() => void applyInviteCode()}
+                >
+                  Apply code
+                </button>
+              </div>
+              <div className="skill-checkin-box">
+                <label className="field">
+                  <span>Assessment skill (pick existing or enter any skill like SQL)</span>
+                  <select
+                    value={inviteInfo?.skill ? "__invite__" : customSkillMode ? "__custom__" : selectedSkill}
+                    disabled={Boolean(inviteInfo?.skill) || Boolean(aiJob)}
+                    onChange={(event) => {
+                      const val = event.target.value;
+                      setInviteError("");
+                      setAiReadyNote("");
+                      if (val === "__custom__") {
+                        setCustomSkillMode(true);
+                        if (availableSkills.some((s) => s.skill === selectedSkill)) {
+                          setSelectedSkill("");
+                        }
+                      } else {
+                        setCustomSkillMode(false);
+                        setSelectedSkill(val);
+                      }
+                    }}
+                  >
+                    {inviteInfo?.skill ? (
+                      <option value="__invite__">{inviteInfo.skill} (locked by invite)</option>
+                    ) : null}
+                    <option value="">All unused skills ({questionCount} available)</option>
+                    {availableSkills.map((item) => (
+                      <option key={item.skill} value={item.skill}>
+                        {item.skill} ({item.count} unused{item.total ? ` of ${item.total}` : ""})
+                      </option>
+                    ))}
+                    <option value="__custom__">+ Enter missing / new skill (AI creates Q&amp;As)...</option>
+                  </select>
+                </label>
+
+                {!inviteInfo?.skill && (customSkillMode || availableSkills.length === 0) ? (
+                  <div className="custom-skill-input-row">
+                    <label className="field">
+                      <span>Type missing skill name (if not in DB, AI generates Q&amp;As automatically)</span>
+                      <input
+                        type="text"
+                        placeholder="e.g. SQL, Python, React, Data Analysis"
+                        value={selectedSkill}
+                        maxLength={60}
+                        disabled={Boolean(aiJob)}
+                        onChange={(event) => {
+                          setSelectedSkill(event.target.value);
+                          setInviteError("");
+                          setAiReadyNote("");
+                        }}
+                      />
+                    </label>
+                    <div className="quick-skill-pills">
+                      {["SQL", "Python", "Java", "React"].map((quick) => (
+                        <button
+                          key={quick}
+                          type="button"
+                          className={selectedSkill.toLowerCase() === quick.toLowerCase() ? "filter-chip active" : "filter-chip"}
+                          disabled={Boolean(aiJob)}
+                          onClick={() => {
+                            setCustomSkillMode(true);
+                            setSelectedSkill(quick);
+                            setInviteError("");
+                          }}
+                        >
+                          {quick}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                ) : null}
+              </div>
+
+              {inviteInfo ? (
+                <p className="save-toast">
+                  Invite verified ({profileById(inviteInfo.profileId).label}
+                  {inviteInfo.skill ? ` · ${inviteInfo.skill}` : ""}
+                  {inviteInfo.hasRefShot ? " · pre-registered ID photo included" : ""}).
+                </p>
+              ) : null}
+              {aiReadyNote ? <p className="save-toast">{aiReadyNote}</p> : null}
+              {aiJob ? (
+                <div className="ai-processing-card" role="status" aria-live="polite">
+                  <div className="ai-spinner" aria-hidden="true" />
+                  <div>
+                    <strong>We are processing your “{aiJob.skill}” assessment…</strong>
+                    <p>
+                      {aiJob.message || `Our AI agent is generating fresh Q&As for ${aiJob.skill} in the backend and saving them to the database.`}
+                    </p>
+                  </div>
+                </div>
+              ) : null}
+              {inviteError ? <p className="error">{inviteError}</p> : null}
+              {serverOk && questionCount === 0 && !selectedSkill.trim() && !aiJob ? (
+                <p className="quiet-note">
+                  {aiConfigured
+                    ? totalQuestionCount > 0
+                      ? "Previous questions are already assigned. Select or type any skill (e.g. SQL) above to auto-generate fresh Q&As with the AI agent."
+                      : "Question bank is empty. Select or type any skill (e.g. SQL) above and click Continue — the AI agent will build and save Q&As automatically."
+                    : "Question bank has no unused questions. Upload Q&As by skill or add an AI Agent key in #/admin."}
+                </p>
+              ) : null}
+              <div className="actions">
+                <button
+                  type="button"
+                  className="primary"
+                  disabled={
+                    Boolean(aiJob) ||
+                    name.trim().length === 0 ||
+                    serverOk !== true ||
+                    (!selectedSkill.trim() && !inviteInfo?.skill && questionCount === 0) ||
+                    (requireInvite && !inviteCode.trim())
+                  }
+                  onClick={() => void handleCheckInContinue()}
+                >
+                  {aiJob ? `Processing ${aiJob.skill}...` : "Continue"}
+                </button>
+              </div>
+            </>
+          ) : null}
+
+          {phase === "check" ? (
+            <div className="two">
+              <Camera attach={attach} warning={checkWarning} />
+              <div>
+                {metrics.error ? <p className="error">{metrics.error}</p> : null}
+                <ul className="check-list">
+                  <Check label="Camera" value={metrics.camera ? "Pass" : "Waiting"} ok={metrics.camera} />
+                  <Check label="Microphone" value={metrics.microphone ? "Pass" : "Waiting"} ok={metrics.microphone} />
+                  <Check label="Face check" value={metrics.ready ? "Pass" : metrics.error ? "Fail" : "Loading"} ok={metrics.ready} />
+                  <li className="check-row">
+                    <span>Voice</span>
+                    <span className="meter" aria-hidden="true"><span style={{ width: `${Math.round(metrics.voiceLevel * 100)}%` }} /></span>
+                    <span className="visually-hidden">Voice level {Math.round(metrics.voiceLevel * 100)} percent</span>
+                  </li>
+                  <Check label="Face in frame" value={metrics.faceCount > 0 ? "Seen" : "Not yet"} ok={metrics.faceCount > 0} />
+                  <Check label="Lighting" value={metrics.lightingIssue ? "Adjust" : "Good"} ok={!metrics.lightingIssue} />
+                  <Check label="Camera source" value={metrics.virtualCamera ? "Virtual" : "Physical"} ok={!metrics.virtualCamera} />
+                  {desktopEnv ? (
+                    <>
+                      <Check
+                        label="Background apps"
+                        value={desktopEnv.prohibitedApps.length === 0 ? "Clear" : `${desktopEnv.prohibitedApps.length} open`}
+                        ok={desktopEnv.prohibitedApps.length === 0}
+                      />
+                      <Check
+                        label="Displays"
+                        value={desktopEnv.displayCount <= 1 ? "Single" : `${desktopEnv.displayCount} active`}
+                        ok={desktopEnv.displayCount <= 1}
+                      />
+                      <Check
+                        label="Environment"
+                        value={desktopEnv.isVirtualMachine ? "VM / RDP" : "Physical PC"}
+                        ok={!desktopEnv.isVirtualMachine}
+                      />
+                    </>
+                  ) : null}
+                  <Check
+                    label="Head position"
+                    value={metrics.faceCount === 0 ? "Waiting" : metrics.faceCount > 1 ? "One face" : headCentered ? "Centered" : "Turned"}
+                    ok={headCentered}
+                  />
+                </ul>
+                {metrics.lightingIssue ? <p className="verify-msg fail">{metrics.lightingIssue}</p> : null}
+                {desktopEnv?.isVirtualMachine ? (
+                  <p className="error">{desktopEnv.vmReason ?? "Virtual machine or remote desktop environment detected."}</p>
+                ) : null}
+                {desktopEnv && desktopEnv.prohibitedApps.length > 0 ? (
+                  <div className="desktop-guard">
+                    <p>
+                      Other running apps detected:{" "}
+                      <strong>{desktopEnv.prohibitedApps.map((appItem) => appItem.label).join(", ")}</strong>
+                    </p>
+                    <div className="actions">
+                      <button
+                        type="button"
+                        className="danger"
+                        disabled={closingApps}
+                        onClick={() => {
+                          setClosingApps(true);
+                          void desktop
+                            ?.closeAllBackgroundApps()
+                            .then((res) => setDesktopEnv({ ...desktopEnv, prohibitedApps: res.remaining }))
+                            .finally(() => setClosingApps(false));
+                        }}
+                      >
+                        {closingApps ? "Closing all apps..." : "Close all background apps"}
+                      </button>
+                      <button type="button" className="quiet" onClick={() => void refreshDesktopEnv()}>
+                        Re-scan
+                      </button>
+                    </div>
+                  </div>
+                ) : null}
+                <div className="actions">
+                  <button
+                    type="button"
+                    className="primary"
+                    disabled={
+                      !metrics.ready ||
+                      !metrics.camera ||
+                      !metrics.microphone ||
+                      metrics.faceCount < 1 ||
+                      Boolean(
+                        desktopEnv?.isPackaged &&
+                          (desktopEnv.prohibitedApps.length > 0 || desktopEnv.displayCount > 1 || desktopEnv.isVirtualMachine),
+                      )
+                    }
+                    onClick={() => setPhase("rules")}
+                  >
+                    Continue
+                  </button>
+                  <button type="button" className="quiet" onClick={() => { reset(); void refreshDesktopEnv(); }}>Retry</button>
+                </div>
+              </div>
+            </div>
+          ) : null}
+
+          {phase === "rules" ? (
+            <>
+              <ol className="agreement">
+                <li>The camera stays on, and the microphone listens for sound. It does not write down the words.</li>
+                <li>A still image is saved when identity verifies or a flag is raised, encrypted at rest, and deleted after {snapshotDays} days.</li>
+                <li>Leaving this window, closing the camera, phones/books in frame, copy, paste, shortcuts, and background apps are written into your log.</li>
+                <li>The clock belongs to the server. Changing the time on this computer does not add time.</li>
+                <li>After you submit, you can read the log of what was recorded. The log does not change the marked score by itself.</li>
+              </ol>
+              <label className="consent">
+                <input type="checkbox" checked={consent} onChange={(event) => setConsent(event.target.checked)} />
+                <span>I understand what is captured, and I agree to be monitored for this exam.</span>
+              </label>
+              <div className="actions">
+                <button type="button" className="primary" disabled={!consent || serverOk !== true || (questionCount === 0 && !selectedSkill.trim() && !inviteInfo?.skill)} onClick={() => setPhase("verify")}>
+                  Continue to photo check
+                </button>
+                <button type="button" className="quiet" onClick={() => setPhase("check")}>Back</button>
+              </div>
+            </>
+          ) : null}
+
+          {phase === "verify" ? (
+            <>
+              {aiJob ? (
+                <div className="ai-processing-card" role="status" aria-live="polite">
+                  <div className="ai-spinner" aria-hidden="true" />
+                  <div>
+                    <strong>We are processing fresh “{aiJob.skill}” questions…</strong>
+                    <p>{aiJob.message}</p>
+                  </div>
+                </div>
+              ) : null}
+              <VerifyStep
+                attach={attach}
+                cameraReady={metrics.ready && metrics.camera}
+                headCentered={headCentered}
+                faceCount={metrics.faceCount}
+                blinkCount={metrics.blinkCount}
+                lightingIssue={metrics.lightingIssue}
+                presetRefUrl={inviteInfo?.refShot ?? null}
+                lockedReference={Boolean(inviteInfo?.hasRefShot)}
+                startError={startError}
+                canStart={consent && serverOk === true && !aiJob}
+                refFace={refFace}
+                liveFace={liveFace}
+                onRefFace={setRefFace}
+                onLiveFace={setLiveFace}
+                onBack={() => setPhase("rules")}
+                onStart={(verified) => void beginExam(verified)}
+              />
+            </>
+          ) : null}
+
+          {phase === "done" ? (
+            <div className="receipt">
+              <h2>
+                {receipt?.status === "expired"
+                  ? "Time is up"
+                  : receipt?.status === "terminated"
+                    ? "Exam terminated"
+                    : "Exam submitted"}
+              </h2>
+              <dl>
+                <dt>Candidate</dt>
+                <dd>{name.trim()}</dd>
+                <dt>Attempt</dt>
+                <dd>{attemptId}</dd>
+                <dt>Result review</dt>
+                <dd>Submitted to Proctor (only Proctor views final results)</dd>
+                <dt>Integrity events</dt>
+                <dd>{receipt ? receipt.eventCount : events.length}</dd>
+                <dt>Trust score</dt>
+                <dd>{receipt ? `${receipt.trustScore}% (${receipt.riskLevel} risk)` : `${integrity.trustScore}%`}</dd>
+              </dl>
+              {closedNote ? <p className="error">{closedNote}</p> : null}
+              {receipt?.status === "expired" ? <p>The server closed the exam at the deadline. Answers sent after that were not kept.</p> : null}
+              <h3>What was logged</h3>
+              {receipt && receipt.events.length > 0 ? (
+                <ul className="log-list">
+                  {receipt.events.map((event) => (
+                    <li key={event.id}>
+                      <time dateTime={new Date(event.wall).toISOString()}>{new Date(event.wall).toLocaleTimeString()}</time>
+                      {" "}{event.message}
+                    </li>
+                  ))}
+                </ul>
+              ) : (
+                <p className="quiet-note">Nothing was logged for this sitting.</p>
+              )}
+              <p className="quiet-note">Still images saved with a flag are encrypted and deleted after {snapshotDays} days.</p>
+              <div className="actions">
+                <button type="button" className="primary" onClick={restart}>New check-in</button>
+              </div>
+            </div>
+          ) : null}
+        </div>
+        <footer className="sheet-foot">
+          <span className="server-line">{serverOk === false ? "Session server offline" : serverOk ? "Session server connected" : "Checking the session server"}</span>
+          {phase !== "done" ? (
+            <span className="console-links">
+              <a href="#/admin">Admin panel</a>
+              <a href="#/proctor">Proctor console</a>
+            </span>
+          ) : null}
+        </footer>
+      </section>
+    </div>
+  );
+}
+
+function Check({ label, value, ok }: { label: string; value: string; ok: boolean }) {
+  return (
+    <li className="check-row">
+      <span>{label}</span>
+      <strong className={ok ? "pass" : "wait"}>{value}</strong>
+    </li>
+  );
+}
+
+function Camera({
+  attach,
+  dock = false,
+  camera = true,
+  microphone = true,
+  warning = null,
+}: {
+  attach: (node: HTMLVideoElement | null) => void;
+  dock?: boolean;
+  camera?: boolean;
+  microphone?: boolean;
+  warning?: string | null;
+}) {
+  const cameraOff = dock && !camera;
+  const microphoneOff = dock && !microphone;
+  const guide = "Place your face inside the oval so the exam can see you.";
+  const statusText = cameraOff ? "Off" : warning ?? "Live";
+  const statusClass = cameraOff ? "rec off" : warning ? "rec warn" : "rec";
+  return (
+    <div className={dock ? "cam cam-dock" : "cam cam-booth"}>
+      <video ref={attach} autoPlay playsInline muted aria-label={guide} />
+      <div className={warning ? "cam-guide warn" : "cam-guide"} aria-hidden="true" />
+      {cameraOff || microphoneOff ? (
+        <div className="cam-off">{cameraOff ? "Camera off" : "Microphone off"}</div>
+      ) : null}
+      <p>
+        <span className={statusClass}>{statusText}</span>
+        {warning && !cameraOff ? null : <span>Monitoring</span>}
+      </p>
+      <p className={dock ? "visually-hidden" : "guide-note"}>{guide}</p>
+    </div>
+  );
+}
