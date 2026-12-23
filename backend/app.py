@@ -21,11 +21,11 @@ from collections import defaultdict
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from threading import Lock, Thread
+from threading import Condition, Lock, Thread
 
 from fastapi import FastAPI, Header, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import Response
+from fastapi.responses import Response, StreamingResponse
 from pydantic import BaseModel, Field
 
 import ai_agent
@@ -210,6 +210,13 @@ class PgConnection:
         else:
             cur.execute(translated)
         return cur
+
+    def executemany(self, sql: str, seq_of_params: list[tuple[object, ...]]) -> None:
+        if not seq_of_params:
+            return
+        cur = self._raw.cursor()
+        translated = sql.replace("?", "%s")
+        psycopg2.extras.execute_batch(cur, translated, seq_of_params, page_size=100)
 
     def executescript(self, sql: str) -> None:
         cur = self._raw.cursor()
@@ -1342,6 +1349,39 @@ def _ai_job_out(conn, job_id: str) -> dict[str, object]:  # type: ignore[no-unty
     }
 
 
+_AI_JOB_COND = Condition()
+_AI_JOB_STATES: dict[str, tuple[int, dict[str, object]]] = {}
+
+
+def _publish_ai_job(payload: dict[str, object]) -> None:
+    job_id = str(payload.get("jobId") or "")
+    if not job_id:
+        return
+    with _AI_JOB_COND:
+        prev_ver = _AI_JOB_STATES[job_id][0] if job_id in _AI_JOB_STATES else 0
+        _AI_JOB_STATES[job_id] = (prev_ver + 1, dict(payload))
+        if len(_AI_JOB_STATES) > 200:
+            oldest = next(iter(_AI_JOB_STATES))
+            if oldest != job_id:
+                _AI_JOB_STATES.pop(oldest, None)
+        _AI_JOB_COND.notify_all()
+
+
+def _update_ai_job_progress(job_id: str, message: str) -> None:
+    with _AI_JOB_COND:
+        entry = _AI_JOB_STATES.get(job_id)
+        if not entry:
+            return
+        ver, snap = entry
+        if snap.get("status") != "processing":
+            return
+        updated = dict(snap)
+        updated["message"] = message
+        updated["updatedAt"] = now_iso()
+        _AI_JOB_STATES[job_id] = (ver + 1, updated)
+        _AI_JOB_COND.notify_all()
+
+
 def _run_ai_job(job_id: str, skill: str, requested_count: int, provider_override: str | None = None) -> None:
     overrides: dict[str, str] = {}
     try:
@@ -1367,12 +1407,13 @@ def _run_ai_job(job_id: str, skill: str, requested_count: int, provider_override
         items: list[dict[str, object]] = result["items"]  # type: ignore[assignment]
         provider_used = str(result["provider"])
         model_used = str(result["model"])
+        _update_ai_job_progress(job_id, f"Generated {len(items)} {skill} Q&As, saving to database...")
 
         with lock:
             conn = connect()
             existing_ids = {str(r["id"]) for r in conn.execute("SELECT id FROM questions").fetchall()}
             next_pos = int(conn.execute("SELECT COALESCE(MAX(position), 0) + 1 AS n FROM questions").fetchone()["n"])
-            saved = 0
+            rows_to_insert: list[tuple[object, ...]] = []
             for item in items:
                 prompt = str(item["prompt"]).strip()
                 kind = str(item["kind"])
@@ -1389,15 +1430,27 @@ def _run_ai_job(job_id: str, skill: str, requested_count: int, provider_override
                     position=next_pos,
                 )
                 check_question(q_in)
-                conn.execute(
-                    """
-                    INSERT INTO questions (id, kind, skill, prompt, options_json, answer, position)
-                    VALUES (?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (qid, kind, skill, prompt, json.dumps(options if kind == "choice" else []), q_in.answer if kind == "choice" else None, next_pos),
+                rows_to_insert.append(
+                    (
+                        qid,
+                        kind,
+                        skill,
+                        prompt,
+                        json.dumps(options if kind == "choice" else []),
+                        q_in.answer if kind == "choice" else None,
+                        next_pos,
+                    )
                 )
                 next_pos += 1
-                saved += 1
+
+            conn.executemany(
+                """
+                INSERT INTO questions (id, kind, skill, prompt, options_json, answer, position)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                rows_to_insert,
+            )
+            saved = len(rows_to_insert)
 
             now_str = now_iso()
             conn.execute(
@@ -1424,7 +1477,9 @@ def _run_ai_job(job_id: str, skill: str, requested_count: int, provider_override
                 f"Generated and saved {saved} Q&As using {provider_used} ({model_used}).",
             )
             conn.commit()
+            final_payload = _ai_job_out(conn, job_id)
             conn.close()
+        _publish_ai_job(final_payload)
     except Exception as exc:
         cfg_secrets = [
             info["apiKey"]
@@ -1444,7 +1499,9 @@ def _run_ai_job(job_id: str, skill: str, requested_count: int, provider_override
             )
             record_audit(conn, "ai_agent", "ai_generation_failed", skill, safe_err[:400])
             conn.commit()
+            fail_payload = _ai_job_out(conn, job_id)
             conn.close()
+        _publish_ai_job(fail_payload)
 
 
 def _enqueue_ai_job(
@@ -1508,6 +1565,7 @@ def _enqueue_ai_job(
         conn.commit()
         out = _ai_job_out(conn, job_id)
         conn.close()
+    _publish_ai_job(out)
 
     worker = Thread(target=_run_ai_job, args=(job_id, clean_skill, requested_count, provider_override), daemon=True)
     _active_ai_threads.append(worker)
@@ -1552,11 +1610,68 @@ def prepare_skill_questions(body: SkillPrepareIn) -> dict[str, object]:
 
 @app.get("/api/skills/jobs/{job_id}")
 def get_skill_job_status(job_id: str) -> dict[str, object]:
+    with _AI_JOB_COND:
+        entry = _AI_JOB_STATES.get(job_id)
+        if entry:
+            return dict(entry[1])
     with lock:
         conn = connect()
         out = _ai_job_out(conn, job_id)
         conn.close()
+    _publish_ai_job(out)
     return out
+
+
+@app.get("/api/skills/jobs/{job_id}/stream")
+def stream_skill_job_status(job_id: str) -> StreamingResponse:
+    def _current() -> tuple[int, dict[str, object]]:
+        with _AI_JOB_COND:
+            entry = _AI_JOB_STATES.get(job_id)
+            if entry:
+                return entry[0], dict(entry[1])
+        with lock:
+            conn = connect()
+            snap = _ai_job_out(conn, job_id)
+            conn.close()
+        _publish_ai_job(snap)
+        with _AI_JOB_COND:
+            entry2 = _AI_JOB_STATES[job_id]
+            return entry2[0], dict(entry2[1])
+
+    initial_ver, initial_snap = _current()
+
+    def event_stream():
+        ver = initial_ver
+        snap = initial_snap
+        yield f"data: {json.dumps(snap)}\n\n"
+        if snap.get("status") in {"completed", "failed"}:
+            return
+        deadline = time.monotonic() + 180.0
+        while time.monotonic() < deadline:
+            changed = False
+            with _AI_JOB_COND:
+                entry = _AI_JOB_STATES.get(job_id)
+                if entry and entry[0] != ver:
+                    ver, snap = entry[0], dict(entry[1])
+                    changed = True
+                else:
+                    _AI_JOB_COND.wait(timeout=10.0)
+                    entry = _AI_JOB_STATES.get(job_id)
+                    if entry and entry[0] != ver:
+                        ver, snap = entry[0], dict(entry[1])
+                        changed = True
+            if changed:
+                yield f"data: {json.dumps(snap)}\n\n"
+                if snap.get("status") in {"completed", "failed"}:
+                    return
+            else:
+                yield ": keepalive\n\n"
+
+    return StreamingResponse(
+        event_stream(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
 
 
 @app.get("/api/admin/ai-settings")
@@ -1858,28 +1973,32 @@ def bulk_upload_questions(body: BulkQuestionsIn, authorization: str | None = Hea
                 )
             )
 
+        initial_db_ids = set(existing_ids)
         created = 0
         updated = 0
+        upsert_rows: list[tuple[object, ...]] = []
         for qid, kind, item_skill, prompt, options, answer, pos in prepared:
-            exists = conn.execute("SELECT 1 FROM questions WHERE id = ?", (qid,)).fetchone() is not None
-            conn.execute(
-                """
-                INSERT INTO questions (id, kind, skill, prompt, options_json, answer, position)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(id) DO UPDATE SET
-                  kind = excluded.kind,
-                  skill = excluded.skill,
-                  prompt = excluded.prompt,
-                  options_json = excluded.options_json,
-                  answer = excluded.answer,
-                  position = excluded.position
-                """,
-                (qid, kind, item_skill, prompt, json.dumps(options), answer, pos),
-            )
-            if exists:
+            if qid in initial_db_ids:
                 updated += 1
             else:
                 created += 1
+                initial_db_ids.add(qid)
+            upsert_rows.append((qid, kind, item_skill, prompt, json.dumps(options), answer, pos))
+
+        conn.executemany(
+            """
+            INSERT INTO questions (id, kind, skill, prompt, options_json, answer, position)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(id) DO UPDATE SET
+              kind = excluded.kind,
+              skill = excluded.skill,
+              prompt = excluded.prompt,
+              options_json = excluded.options_json,
+              answer = excluded.answer,
+              position = excluded.position
+            """,
+            upsert_rows,
+        )
 
         record_audit(
             conn,

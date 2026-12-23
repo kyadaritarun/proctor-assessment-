@@ -1,6 +1,7 @@
 import json
 import os
 import tempfile
+from threading import Lock
 import time
 import unittest
 from datetime import datetime, timedelta, timezone
@@ -698,11 +699,14 @@ class ClockAndSecurityTests(unittest.TestCase):
                 return self._payload
 
         batch_calls = 0
+        batch_lock = Lock()
 
         def fake_post(_url: str, **_kwargs) -> FakeResp:
             nonlocal batch_calls
-            batch_calls += 1
-            start_idx = (batch_calls - 1) * 15 + 1
+            with batch_lock:
+                batch_calls += 1
+                call_num = batch_calls
+            start_idx = (call_num - 1) * 10 + 1
             items = [
                 {
                     "kind": "choice",
@@ -715,7 +719,7 @@ class ClockAndSecurityTests(unittest.TestCase):
                     ],
                     "answer": "a",
                 }
-                for idx in range(start_idx, start_idx + 15)
+                for idx in range(start_idx, start_idx + 10)
             ]
             return FakeResp({"choices": [{"message": {"content": json.dumps(items)}}]})
 
@@ -761,7 +765,7 @@ class ClockAndSecurityTests(unittest.TestCase):
                     self.assertIsNotNone(final_job)
                     self.assertEqual(final_job["status"], "completed")
                     self.assertEqual(final_job["generatedCount"], 30)
-                    self.assertEqual(batch_calls, 2)
+                    self.assertEqual(batch_calls, 3)
 
                     attempt = client.post(
                         "/api/attempts",
@@ -834,16 +838,19 @@ class ClockAndSecurityTests(unittest.TestCase):
         self.assertTrue(all("?key=" not in url for url, _ in seen_calls))
         self.assertTrue(all(hdr == "AQ.secret-gemini-key-9999" for _, hdr in seen_calls))
 
-        # 2) Persistent 503 on gemini-3.5-flash-lite -> automatic failover to gemini-flash-latest
+        # 2) Persistent 503 on gemini-3.5-flash-lite -> automatic failover to fast gemini-flash-lite-latest
         fallback_urls: list[str] = []
+        seen_thinking: list[dict | None] = []
+        fallback_json = json.dumps(valid_payload)
 
-        def fake_fallback_post(url: str, **_kwargs) -> FakeResp:
+        def fake_fallback_post(url: str, json: dict | None = None, **_kwargs) -> FakeResp:  # type: ignore[override]
             fallback_urls.append(url)
+            seen_thinking.append((json or {}).get("generationConfig", {}).get("thinkingConfig"))
             if "gemini-3.5-flash-lite" in url:
                 req = httpx.Request("POST", url)
                 resp = httpx.Response(503, request=req)
                 raise httpx.HTTPStatusError("Server error '503 Service Unavailable'", request=req, response=resp)
-            return FakeResp({"candidates": [{"content": {"parts": [{"text": json.dumps(valid_payload)}]}}]})
+            return FakeResp({"candidates": [{"content": {"parts": [{"text": fallback_json}]}}]})
 
         res_fallback = ai_agent.generate_questions_with_ai(
             skill="HTTP",
@@ -852,10 +859,52 @@ class ClockAndSecurityTests(unittest.TestCase):
             http_post=fake_fallback_post,
         )
         self.assertEqual(res_fallback["provider"], "gemini")
-        self.assertEqual(res_fallback["model"], "gemini-flash-latest")
+        self.assertEqual(res_fallback["model"], "gemini-flash-lite-latest")
         self.assertEqual(len(res_fallback["items"]), 1)
         self.assertTrue(any("gemini-3.5-flash-lite" in u for u in fallback_urls))
-        self.assertTrue(any("gemini-flash-latest" in u for u in fallback_urls))
+        self.assertTrue(any("gemini-flash-lite-latest" in u for u in fallback_urls))
+        self.assertTrue(any(tc == {"thinkingLevel": "minimal"} for tc in seen_thinking))
+
+    def test_gemini_400_thinking_config_falls_back_cleanly(self) -> None:
+        class FakeResp:
+            def __init__(self, payload: dict) -> None:
+                self._payload = payload
+
+            def raise_for_status(self) -> None:
+                return None
+
+            def json(self) -> dict:
+                return self._payload
+
+        payload_items = [
+            {
+                "kind": "choice",
+                "prompt": "Which layer guarantees packet order in TCP/IP?",
+                "options": [{"id": "a", "label": "Transport"}, {"id": "b", "label": "Link"}],
+                "answer": "a",
+            }
+        ]
+        saw_without_thinking = False
+        ok_json = json.dumps(payload_items)
+
+        def fake_400_then_ok(url: str, json: dict, **_kwargs) -> FakeResp:  # type: ignore[override]
+            nonlocal saw_without_thinking
+            gen_cfg = json.get("generationConfig", {})
+            if "thinkingConfig" in gen_cfg:
+                req = httpx.Request("POST", url)
+                resp = httpx.Response(400, request=req)
+                raise httpx.HTTPStatusError("400 Bad Request", request=req, response=resp)
+            saw_without_thinking = True
+            return FakeResp({"candidates": [{"content": {"parts": [{"text": ok_json}]}}]})
+
+        res = ai_agent.generate_questions_with_ai(
+            skill="Networking",
+            count=1,
+            overrides={"ai_provider": "gemini", "ai_key_gemini": "AQ.test-key-1234", "ai_gemini_model": "gemini-3.8-flash"},
+            http_post=fake_400_then_ok,
+        )
+        self.assertTrue(saw_without_thinking)
+        self.assertEqual(len(res["items"]), 1)
 
     def test_ai_generation_failure_never_exposes_api_key(self) -> None:
         secret = "AQ.TopSecretGeminiKey123456"
@@ -875,6 +924,73 @@ class ClockAndSecurityTests(unittest.TestCase):
         msg = str(ctx.exception)
         self.assertNotIn(secret, msg)
         self.assertIn("503", msg)
+
+    def test_skill_job_sse_stream_pushes_completion_in_single_connection(self) -> None:
+        class FakeResp:
+            def __init__(self, payload: dict) -> None:
+                self._payload = payload
+
+            def raise_for_status(self) -> None:
+                return None
+
+            def json(self) -> dict:
+                return self._payload
+
+        def fake_delayed_post(_url: str, **_kwargs) -> FakeResp:
+            time.sleep(0.08)
+            items = [
+                {
+                    "kind": "choice",
+                    "prompt": "What does SSE stand for in HTTP streaming?",
+                    "options": [{"id": "a", "label": "Server-Sent Events"}, {"id": "b", "label": "Socket Stream Engine"}],
+                    "answer": "a",
+                }
+            ]
+            return FakeResp({"choices": [{"message": {"content": json.dumps(items)}}]})
+
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            old_db = backend_app.DB_PATH
+            old_force = backend_app.FORCE_SQLITE
+            old_transport = backend_app.AI_HTTP_POST
+            backend_app.DB_PATH = Path(tmp) / "sse.sqlite"
+            backend_app.FORCE_SQLITE = True
+            backend_app.AI_HTTP_POST = fake_delayed_post
+            try:
+                backend_app.init_db()
+                with TestClient(backend_app.app) as client:
+                    login = client.post("/api/auth/login", json={"password": backend_app.STAFF_PASSWORD, "portal": "admin"})
+                    headers = {"Authorization": f"Bearer {login.json()['token']}"}
+                    client.put(
+                        "/api/admin/ai-settings",
+                        headers=headers,
+                        json={"preferredProvider": "groq", "defaultCount": 1, "groqApiKey": "gsk_sse_test"},
+                    )
+                    started = client.post(
+                        "/api/admin/questions/ai-generate",
+                        headers=headers,
+                        json={"skill": "SSE", "count": 1},
+                    )
+                    self.assertEqual(started.status_code, 200)
+                    job_id = started.json()["jobId"]
+
+                    events: list[dict] = []
+                    with client.stream("GET", f"/api/skills/jobs/{job_id}/stream") as stream_resp:
+                        self.assertEqual(stream_resp.status_code, 200)
+                        for line in stream_resp.iter_lines():
+                            if line.startswith("data: "):
+                                events.append(json.loads(line.removeprefix("data: ")))
+                                if events[-1].get("status") in {"completed", "failed"}:
+                                    break
+
+                    self.assertGreaterEqual(len(events), 1)
+                    self.assertEqual(events[-1]["status"], "completed")
+                    self.assertEqual(events[-1]["generatedCount"], 1)
+            finally:
+                for thread in list(backend_app._active_ai_threads):
+                    thread.join(timeout=1.0)
+                backend_app.AI_HTTP_POST = old_transport
+                backend_app.DB_PATH = old_db
+                backend_app.FORCE_SQLITE = old_force
 
 
 if __name__ == "__main__":

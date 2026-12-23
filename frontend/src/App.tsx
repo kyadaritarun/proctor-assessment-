@@ -5,13 +5,13 @@ import {
   checkServer,
   createAttempt,
   getAttempt,
-  getSkillJob,
   heartbeatAttempt,
   postEvent,
   prepareSkill,
   saveAnswers,
   setCandidateToken,
   submitAttempt,
+  subscribeSkillJob,
   verifyInvite,
   type AiJobStatus,
   type AttemptRecord,
@@ -794,43 +794,39 @@ function CandidateRoom() {
   }
 
   useEffect(() => {
-    if (!aiJob || aiJob.status !== "processing" || !aiJob.jobId) return;
+    const jobId = aiJob?.jobId;
+    if (!jobId || aiJob?.status !== "processing") return;
     let stopped = false;
-    const jobId = aiJob.jobId;
-    const timer = window.setInterval(() => {
-      void getSkillJob(jobId)
-        .then((next) => {
+    const unsubscribe = subscribeSkillJob(jobId, (next) => {
+      if (stopped) return;
+      if (next.status === "processing") {
+        setAiJob(next);
+        return;
+      }
+      unsubscribe();
+      if (next.status === "completed") {
+        void refreshHealth().then(() => {
           if (stopped) return;
-          if (next.status === "processing") {
-            setAiJob(next);
-            return;
-          }
-          window.clearInterval(timer);
-          if (next.status === "completed") {
-            void refreshHealth().then(() => {
-              if (stopped) return;
-              const target = aiTargetStep;
-              setAiJob(null);
-              setAiTargetStep(null);
-              setAiReadyNote(`Prepared ${next.generatedCount ?? next.availableCount} fresh ${next.skill} question(s) in database.`);
-              if (target === "check") setPhase("check");
-              else if (target === "exam") void beginExam(pendingVerifyRef.current);
-            });
-            return;
-          }
+          const target = aiTargetStep;
           setAiJob(null);
           setAiTargetStep(null);
-          const errText = next.error || next.message || "AI question generation failed.";
-          if (aiTargetStep === "exam") setStartError(errText);
-          else setInviteError(errText);
-        })
-        .catch(() => undefined);
-    }, 1200);
+          setAiReadyNote(`Prepared ${next.generatedCount ?? next.availableCount} fresh ${next.skill} question(s) in database.`);
+          if (target === "check") setPhase("check");
+          else if (target === "exam") void beginExam(pendingVerifyRef.current);
+        });
+        return;
+      }
+      setAiJob(null);
+      setAiTargetStep(null);
+      const errText = next.error || next.message || "AI question generation failed.";
+      if (aiTargetStep === "exam") setStartError(errText);
+      else setInviteError(errText);
+    });
     return () => {
       stopped = true;
-      window.clearInterval(timer);
+      unsubscribe();
     };
-  }, [aiJob, aiTargetStep, refreshHealth]);
+  }, [aiJob?.jobId, aiJob?.status, aiTargetStep, refreshHealth]);
 
   function restart() {
     submitted.current = false;

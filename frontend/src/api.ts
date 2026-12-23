@@ -286,6 +286,75 @@ export function getSkillJob(jobId: string): Promise<AiJobStatus> {
   return request(`/api/skills/jobs/${encodeURIComponent(jobId)}`);
 }
 
+export function subscribeSkillJob(
+  jobId: string,
+  onUpdate: (job: AiJobStatus) => void,
+): () => void {
+  let closed = false;
+  let timer: number | undefined;
+  let source: EventSource | undefined;
+
+  const stop = () => {
+    closed = true;
+    if (source) {
+      source.close();
+      source = undefined;
+    }
+    if (timer !== undefined) {
+      window.clearInterval(timer);
+      timer = undefined;
+    }
+  };
+
+  const startFallbackPoll = () => {
+    if (closed || timer !== undefined) return;
+    const poll = () => {
+      void getSkillJob(jobId)
+        .then((next) => {
+          if (closed) return;
+          onUpdate(next);
+          if (next.status !== "processing") {
+            stop();
+          }
+        })
+        .catch(() => undefined);
+    };
+    poll();
+    timer = window.setInterval(poll, 1500);
+  };
+
+  if (typeof EventSource !== "undefined") {
+    try {
+      source = new EventSource(apiUrl(`/api/skills/jobs/${encodeURIComponent(jobId)}/stream`));
+      source.onmessage = (event) => {
+        if (closed) return;
+        try {
+          const next = JSON.parse(event.data) as AiJobStatus;
+          onUpdate(next);
+          if (next.status !== "processing") {
+            stop();
+          }
+        } catch {
+          // Ignore malformed event frames.
+        }
+      };
+      source.onerror = () => {
+        if (source) {
+          source.close();
+          source = undefined;
+        }
+        startFallbackPoll();
+      };
+      return stop;
+    } catch {
+      // Fall back to HTTP polling when EventSource cannot open.
+    }
+  }
+
+  startFallbackPoll();
+  return stop;
+}
+
 export function getAiSettings(): Promise<AiSettingsResponse> {
   return request("/api/admin/ai-settings");
 }

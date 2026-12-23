@@ -8,13 +8,13 @@ import {
   downloadCsv,
   getAdminSettings,
   getAiSettings,
-  getSkillJob,
   listAuditLogs,
   listInvites,
   listStaffQuestions,
   releaseAssignedQuestions,
   saveQuestion,
   setStaffToken,
+  subscribeSkillJob,
   updateAdminSettings,
   updateAiSettings,
   type AdminSummary,
@@ -210,35 +210,31 @@ export function AdminPanel() {
   }, [tab]);
 
   useEffect(() => {
-    if (!aiGenJob || aiGenJob.status !== "processing" || !aiGenJob.jobId) return;
+    const jobId = aiGenJob?.jobId;
+    if (!jobId || aiGenJob?.status !== "processing") return;
     let stopped = false;
-    const jobId = aiGenJob.jobId;
-    const timer = window.setInterval(() => {
-      void getSkillJob(jobId)
-        .then((next) => {
-          if (stopped) return;
-          setAiGenJob(next);
-          if (next.status !== "processing") {
-            window.clearInterval(timer);
-            if (next.status === "completed") {
-              setAiGenDone(
-                `Done! Generated ${next.generatedCount ?? 0} "${next.skill}" Q&As (${next.provider ?? "ai"}) and saved to database.`,
-              );
-              setSelectedSkill(next.skill);
-              void listStaffQuestions().then(setQuestions).catch(() => undefined);
-              void getAiSettings().then(setAiSettings).catch(() => undefined);
-            } else {
-              setAiGenErr(next.error || next.message || "AI generation failed.");
-            }
-          }
-        })
-        .catch(() => undefined);
-    }, 1200);
+    const unsubscribe = subscribeSkillJob(jobId, (next) => {
+      if (stopped) return;
+      setAiGenJob(next);
+      if (next.status !== "processing") {
+        unsubscribe();
+        if (next.status === "completed") {
+          setAiGenDone(
+            `Done! Generated ${next.generatedCount ?? 0} "${next.skill}" Q&As (${next.provider ?? "ai"}) and saved to database.`,
+          );
+          setSelectedSkill(next.skill);
+          void listStaffQuestions().then(setQuestions).catch(() => undefined);
+          void getAiSettings().then(setAiSettings).catch(() => undefined);
+        } else {
+          setAiGenErr(next.error || next.message || "AI generation failed.");
+        }
+      }
+    });
     return () => {
       stopped = true;
-      window.clearInterval(timer);
+      unsubscribe();
     };
-  }, [aiGenJob]);
+  }, [aiGenJob?.jobId, aiGenJob?.status]);
 
   const users = summary?.users ?? 0;
   const submitted = summary?.usersSubmitted ?? 0;

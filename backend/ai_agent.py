@@ -6,9 +6,11 @@ and any custom OpenAI-compatible endpoint configured via environment variables o
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 import re
+from threading import Lock
 import time
 from typing import Any, Callable
 
@@ -18,13 +20,34 @@ PROVIDER_IDS = ("antigravity", "groq", "openai", "gemini", "custom")
 TRANSIENT_HTTP_CODES = frozenset({429, 500, 502, 503, 504})
 GEMINI_FALLBACK_CODES = frozenset({404, 429, 500, 502, 503, 504})
 GEMINI_FALLBACK_MODELS = (
+    "gemini-flash-lite-latest",
+    "gemini-3.6-flash",
     "gemini-flash-latest",
     "gemini-3.8-flash",
-    "gemini-3.6-flash",
-    "gemini-flash-lite-latest",
     "gemini-2.5-flash",
     "gemini-3.5-flash-lite",
 )
+BATCH_FOCUS_ANGLES = (
+    "core fundamentals, syntax, and standard usage",
+    "applied real-world scenarios, design choices, and edge cases",
+    "debugging, performance optimization, security, and troubleshooting",
+)
+
+_COOLDOWN_LOCK = Lock()
+_MODEL_COOLDOWN_UNTIL: dict[str, float] = {}
+_CLIENT_LOCK = Lock()
+_SHARED_HTTP_CLIENT: httpx.Client | None = None
+
+
+def _get_http_client() -> httpx.Client:
+    global _SHARED_HTTP_CLIENT
+    with _CLIENT_LOCK:
+        if _SHARED_HTTP_CLIENT is None or _SHARED_HTTP_CLIENT.is_closed:
+            _SHARED_HTTP_CLIENT = httpx.Client(
+                timeout=45.0,
+                limits=httpx.Limits(max_connections=24, max_keepalive_connections=12),
+            )
+        return _SHARED_HTTP_CLIENT
 
 
 def _clean_json_text(raw: str) -> str:
@@ -147,6 +170,7 @@ def _build_prompt(
     count: int,
     exclude_prompts: list[str],
     written_target: int | None = None,
+    focus_hint: str | None = None,
 ) -> tuple[str, str]:
     if written_target is None:
         written_target = 2 if count >= 20 else (1 if count >= 4 else 0)
@@ -154,22 +178,22 @@ def _build_prompt(
     choice_target = count - written_target
     avoid_block = ""
     if exclude_prompts:
-        trimmed = [f"- {p[:140]}" for p in exclude_prompts[-45:]]
-        avoid_block = "\nDo NOT repeat or paraphrase any of these already-used questions:\n" + "\n".join(trimmed)
+        trimmed = [f"- {p[:90]}" for p in exclude_prompts[-20:]]
+        avoid_block = "\nDo NOT repeat or paraphrase:\n" + "\n".join(trimmed)
+    focus_line = f"- Topic focus: {focus_hint}.\n" if focus_hint else ""
 
     system_msg = (
-        "You are a senior technical & operational assessment author with decades of experience. "
-        "Always respond with valid JSON only (no prose before or after)."
+        "You are a senior technical & operational assessment author. "
+        "Respond with valid JSON only (no markdown fences or commentary)."
     )
     user_msg = (
-        f"Create {count} original, practical assessment questions for the skill '{skill}'.\n"
-        f"- Include exactly {choice_target} multiple-choice questions (`kind`: \"choice\") and "
-        f"{written_target} open written scenario question(s) (`kind`: \"written\").\n"
-        "- For each choice question, provide exactly 4 clear options with ids \"a\", \"b\", \"c\", \"d\" and a verified "
-        "\"answer\" set to one of \"a\", \"b\", \"c\", or \"d\".\n"
-        "- Avoid trick wording, ambiguous answers, or duplicate concepts.\n"
+        f"Create {count} original assessment questions for '{skill}'.\n"
+        f"{focus_line}"
+        f"- Exactly {choice_target} MCQs (`kind`: \"choice\") and {written_target} open scenario(s) (`kind`: \"written\").\n"
+        "- For each MCQ: 4 concise options (\"a\",\"b\",\"c\",\"d\", under 15 words each) and verified \"answer\".\n"
+        "- Keep stems concise (1-2 sentences) with zero duplicate concepts.\n"
         f"{avoid_block}\n"
-        'Return strictly a JSON array of objects with schema:\n'
+        'Return strictly a JSON array:\n'
         '[{"kind":"choice","prompt":"...","options":[{"id":"a","label":"..."},{"id":"b","label":"..."},'
         '{"id":"c","label":"..."},{"id":"d","label":"..."}],"answer":"a"}]'
     )
@@ -284,20 +308,20 @@ def _post_json(
     max_attempts: int = 2,
     retry_delay: float | None = None,
 ) -> dict[str, Any]:
-    delay_base = (0.0 if http_post is not None else 0.9) if retry_delay is None else retry_delay
+    delay_base = (0.0 if http_post is not None else 0.35) if retry_delay is None else retry_delay
     attempts = max(1, max_attempts)
     last_exc: Exception | None = None
 
     for attempt in range(attempts):
         try:
             if http_post is not None:
-                resp = http_post(url, headers=headers, json=payload, timeout=60.0)
+                resp = http_post(url, headers=headers, json=payload, timeout=45.0)
                 resp.raise_for_status()
                 return resp.json()
-            with httpx.Client(timeout=60.0) as client:
-                resp = client.post(url, headers=headers, json=payload)
-                resp.raise_for_status()
-                return resp.json()
+            client = _get_http_client()
+            resp = client.post(url, headers=headers, json=payload, timeout=45.0)
+            resp.raise_for_status()
+            return resp.json()
         except httpx.HTTPStatusError as exc:
             last_exc = exc
             if exc.response.status_code in TRANSIENT_HTTP_CODES and attempt + 1 < attempts:
@@ -373,6 +397,43 @@ def _extract_gemini_text(data: dict[str, Any]) -> str:
     return text
 
 
+def _gemini_generation_config(model: str, include_thinking: bool = True) -> dict[str, Any]:
+    cfg: dict[str, Any] = {
+        "temperature": 0.4,
+        "maxOutputTokens": 4096,
+        "responseMimeType": "application/json",
+    }
+    if not include_thinking:
+        return cfg
+    lower = model.lower()
+    if "2.5" in lower or "2.0" in lower:
+        cfg["thinkingConfig"] = {"thinkingBudget": 0}
+    elif "lite" in lower or "3.5" in lower or "3.6" in lower:
+        cfg["thinkingConfig"] = {"thinkingLevel": "minimal"}
+    elif "3." in lower or "flash-latest" in lower:
+        cfg["thinkingConfig"] = {"thinkingLevel": "low"}
+    return cfg
+
+
+def _mark_model_cooldown(model: str, seconds: float) -> None:
+    with _COOLDOWN_LOCK:
+        _MODEL_COOLDOWN_UNTIL[model] = time.monotonic() + seconds
+
+
+def _ordered_gemini_candidates(primary_model: str, apply_cooldown: bool) -> list[str]:
+    ordered: list[str] = []
+    for candidate in (primary_model, *GEMINI_FALLBACK_MODELS):
+        clean_model = (candidate or "").strip()
+        if clean_model and clean_model not in ordered:
+            ordered.append(clean_model)
+    if not apply_cooldown:
+        return ordered
+    now_mono = time.monotonic()
+    with _COOLDOWN_LOCK:
+        healthy = [m for m in ordered if _MODEL_COOLDOWN_UNTIL.get(m, 0.0) <= now_mono]
+    return healthy or ordered
+
+
 def _call_gemini(
     api_key: str,
     model: str,
@@ -384,33 +445,46 @@ def _call_gemini(
         "Content-Type": "application/json",
         "x-goog-api-key": api_key,
     }
-    payload = {
-        "systemInstruction": {"parts": [{"text": system_msg}]},
-        "contents": [{"role": "user", "parts": [{"text": user_msg}]}],
-        "generationConfig": {"temperature": 0.4, "maxOutputTokens": 8192, "responseMimeType": "application/json"},
-    }
-    candidates_models: list[str] = []
-    for candidate in (model, *GEMINI_FALLBACK_MODELS):
-        clean_model = (candidate or "").strip()
-        if clean_model and clean_model not in candidates_models:
-            candidates_models.append(clean_model)
+    apply_cooldown = http_post is None
+    candidates_models = _ordered_gemini_candidates(model, apply_cooldown=apply_cooldown)
 
     last_exc: Exception | None = None
     for idx, candidate_model in enumerate(candidates_models):
         endpoint = f"https://generativelanguage.googleapis.com/v1beta/models/{candidate_model}:generateContent"
-        try:
-            data = _post_json(endpoint, headers, payload, http_post=http_post, max_attempts=2)
-            return _extract_gemini_text(data), candidate_model
-        except httpx.HTTPStatusError as exc:
-            last_exc = exc
-            if exc.response.status_code in GEMINI_FALLBACK_CODES and idx + 1 < len(candidates_models):
-                continue
-            raise
-        except (httpx.TimeoutException, httpx.TransportError, ValueError, json.JSONDecodeError) as exc:
-            last_exc = exc
-            if idx + 1 < len(candidates_models):
-                continue
-            raise
+        attempts_for_model = 2 if idx == 0 else 1
+        for include_thinking in (True, False):
+            payload = {
+                "systemInstruction": {"parts": [{"text": system_msg}]},
+                "contents": [{"role": "user", "parts": [{"text": user_msg}]}],
+                "generationConfig": _gemini_generation_config(candidate_model, include_thinking=include_thinking),
+            }
+            try:
+                data = _post_json(
+                    endpoint,
+                    headers,
+                    payload,
+                    http_post=http_post,
+                    max_attempts=attempts_for_model,
+                )
+                return _extract_gemini_text(data), candidate_model
+            except httpx.HTTPStatusError as exc:
+                last_exc = exc
+                status = exc.response.status_code
+                if status == 400 and include_thinking:
+                    continue
+                if status in GEMINI_FALLBACK_CODES:
+                    if apply_cooldown:
+                        _mark_model_cooldown(candidate_model, 300.0 if status == 404 else 90.0)
+                    if idx + 1 < len(candidates_models):
+                        break
+                raise
+            except (httpx.TimeoutException, httpx.TransportError, ValueError, json.JSONDecodeError) as exc:
+                last_exc = exc
+                if apply_cooldown:
+                    _mark_model_cooldown(candidate_model, 60.0)
+                if idx + 1 < len(candidates_models):
+                    break
+                raise
 
     if last_exc is not None:
         raise last_exc
@@ -433,6 +507,46 @@ def _call_provider_once(
     return _call_openai_compatible(base_url, api_key, model, system_msg, user_msg, http_post=http_post)
 
 
+def _run_batch_request(
+    pid: str,
+    info: dict[str, str],
+    skill: str,
+    ask_count: int,
+    written_want: int,
+    avoid_list: list[str],
+    focus_hint: str | None,
+    http_post: Callable[..., Any] | None,
+    model_override: str,
+) -> tuple[list[dict[str, object]], str]:
+    system_msg, user_msg = _build_prompt(
+        skill,
+        ask_count,
+        avoid_list,
+        written_target=written_want,
+        focus_hint=focus_hint,
+    )
+    try:
+        raw_text, model_used = _call_provider_once(
+            pid, info, system_msg, user_msg, http_post=http_post, model_override=model_override
+        )
+    except Exception as batch_exc:
+        is_transient = isinstance(batch_exc, (httpx.TimeoutException, httpx.TransportError)) or (
+            isinstance(batch_exc, httpx.HTTPStatusError)
+            and batch_exc.response.status_code in TRANSIENT_HTTP_CODES
+        )
+        if is_transient and ask_count > 6:
+            small_count = 6
+            small_sys, small_user = _build_prompt(
+                skill, small_count, avoid_list, written_target=min(1, written_want), focus_hint=focus_hint
+            )
+            raw_text, model_used = _call_provider_once(
+                pid, info, small_sys, small_user, http_post=http_post, model_override=model_override
+            )
+            return parse_generated_items(raw_text, skill, small_count), model_used
+        raise
+    return parse_generated_items(raw_text, skill, ask_count), model_used
+
+
 def generate_questions_with_ai(
     skill: str,
     count: int | None = None,
@@ -440,7 +554,7 @@ def generate_questions_with_ai(
     overrides: dict[str, str] | None = None,
     http_post: Callable[..., Any] | None = None,
 ) -> dict[str, object]:
-    """Generates validated Q&As for `skill` in reliable batches (up to 50 items) via configured AI provider(s)."""
+    """Generates validated Q&As for `skill` using concurrent mini-batches (up to 50 items)."""
     cfg = resolve_ai_config(overrides)
     providers: dict[str, dict[str, str]] = cfg["providers"]  # type: ignore[assignment]
     preferred = str(cfg["preferredProvider"])
@@ -471,40 +585,63 @@ def generate_questions_with_ai(
         avoid_list = list(exclude_prompts or [])
         seen_norms = {p.strip().casefold() for p in avoid_list}
         try:
-            max_batches = max(1, (target_count + 14) // 15 + 1)
-            for batch_idx in range(max_batches):
-                remaining = target_count - len(collected)
-                if remaining <= 0:
-                    break
-                ask_count = min(15, remaining) if target_count > 15 else remaining
-                written_want = (2 if target_count >= 20 else 1) if (batch_idx == 0 and ask_count >= 4) else 0
-                system_msg, user_msg = _build_prompt(skill, ask_count, avoid_list, written_target=written_want)
-                try:
-                    raw_text, model_used = _call_provider_once(
-                        pid, info, system_msg, user_msg, http_post=http_post, model_override=active_model
-                    )
-                    active_model = model_used
-                except Exception as batch_exc:
-                    is_transient = isinstance(batch_exc, (httpx.TimeoutException, httpx.TransportError)) or (
-                        isinstance(batch_exc, httpx.HTTPStatusError)
-                        and batch_exc.response.status_code in TRANSIENT_HTTP_CODES
-                    )
-                    if is_transient and ask_count > 6:
-                        smaller_count = 6
-                        small_sys, small_user = _build_prompt(skill, smaller_count, avoid_list, written_target=0)
-                        raw_text, model_used = _call_provider_once(
-                            pid, info, small_sys, small_user, http_post=http_post, model_override=active_model
-                        )
-                        active_model = model_used
-                        ask_count = smaller_count
-                    elif collected:
-                        break
-                    else:
-                        raise
+            chunk_limit = 10
+            chunk_sizes: list[int] = []
+            rem = target_count
+            while rem > 0:
+                sz = min(chunk_limit, rem)
+                chunk_sizes.append(sz)
+                rem -= sz
 
-                parsed_batch = parse_generated_items(raw_text, skill, ask_count)
-                added_here = 0
-                for item in parsed_batch:
+            written_total = 2 if target_count >= 20 else (1 if target_count >= 4 else 0)
+            batch_specs: list[tuple[int, int, str | None]] = []
+            written_rem = written_total
+            for idx, sz in enumerate(chunk_sizes):
+                w = 1 if (written_rem > 0 and sz >= 4) else 0
+                written_rem -= w
+                focus = BATCH_FOCUS_ANGLES[idx % len(BATCH_FOCUS_ANGLES)] if len(chunk_sizes) > 1 else None
+                batch_specs.append((sz, w, focus))
+            if written_rem > 0 and batch_specs:
+                sz0, w0, f0 = batch_specs[0]
+                batch_specs[0] = (sz0, min(sz0, w0 + written_rem), f0)
+
+            batch_errors: list[Exception] = []
+            batch_results: list[tuple[list[dict[str, object]], str] | None] = [None] * len(batch_specs)
+
+            if len(batch_specs) == 1:
+                sz, w, focus = batch_specs[0]
+                batch_results[0] = _run_batch_request(
+                    pid, info, skill, sz, w, avoid_list, focus, http_post, active_model
+                )
+            else:
+                with ThreadPoolExecutor(max_workers=min(3, len(batch_specs))) as pool:
+                    futures = [
+                        pool.submit(
+                            _run_batch_request,
+                            pid,
+                            info,
+                            skill,
+                            min(12, sz + 2),
+                            w,
+                            list(avoid_list),
+                            focus,
+                            http_post,
+                            active_model,
+                        )
+                        for sz, w, focus in batch_specs
+                    ]
+                    for idx, fut in enumerate(futures):
+                        try:
+                            batch_results[idx] = fut.result()
+                        except Exception as exc:
+                            batch_errors.append(exc)
+
+            for entry in batch_results:
+                if entry is None:
+                    continue
+                items_here, model_used = entry
+                active_model = model_used
+                for item in items_here:
                     p_str = str(item["prompt"])
                     norm = p_str.strip().casefold()
                     if norm in seen_norms:
@@ -512,14 +649,37 @@ def generate_questions_with_ai(
                     seen_norms.add(norm)
                     avoid_list.append(p_str)
                     collected.append(item)
-                    added_here += 1
                     if len(collected) >= target_count:
                         break
-                if target_count <= 15 or added_here == 0:
+                if len(collected) >= target_count:
                     break
 
             if not collected:
+                if batch_errors:
+                    raise batch_errors[0]
                 raise ValueError("AI provider returned only duplicate questions.")
+
+            # Quick single top-up pass if parallel deduplication or a dropped chunk left a shortfall
+            if len(collected) < target_count and len(batch_specs) > 1:
+                shortfall = min(10, target_count - len(collected))
+                try:
+                    topup_items, model_used = _run_batch_request(
+                        pid, info, skill, shortfall, 0, avoid_list, None, http_post, active_model
+                    )
+                    active_model = model_used
+                    for item in topup_items:
+                        p_str = str(item["prompt"])
+                        norm = p_str.strip().casefold()
+                        if norm in seen_norms:
+                            continue
+                        seen_norms.add(norm)
+                        avoid_list.append(p_str)
+                        collected.append(item)
+                        if len(collected) >= target_count:
+                            break
+                except Exception:
+                    pass
+
             return {
                 "provider": pid,
                 "model": active_model,
