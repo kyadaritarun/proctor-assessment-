@@ -1184,6 +1184,139 @@ class ClockAndSecurityTests(unittest.TestCase):
                 backend_app.DB_PATH = old_db
                 backend_app.FORCE_SQLITE = old_force
 
+    def test_malformed_json_salvage_and_retry_on_ollama(self) -> None:
+        # 1) Salvages valid objects when one item has malformed JSON or trailing comma
+        dirty = (
+            '[{"kind":"choice","prompt":"What does Node.js use for non-blocking I/O?",'
+            '"options":[{"id":"a","label":"Event loop"},{"id":"b","label":"Thread per byte"}],'
+            '"answer":"a"},'
+            '{"kind":"choice","prompt":"Broken "unescaped" quote question?",'
+            '"options":[{"id":"a","label":"X"}], "answer":"a"},'
+            '{"kind":"choice","prompt":"Which built-in module handles file paths?",'
+            '"options":[{"id":"a","label":"fs"},{"id":"b","label":"path"}],'
+            '"answer":"b",},]'
+        )
+        salvaged = ai_agent.parse_generated_items(dirty, "Node", 5)
+        self.assertEqual(len(salvaged), 2)
+        self.assertEqual(salvaged[0]["answer"], "a")
+        self.assertEqual(salvaged[1]["answer"], "b")
+
+        # 2) Retries automatically if JSON parse fails on first attempt and enforces response_format=json_object
+        class FakeResp:
+            def __init__(self, payload: dict) -> None:
+                self._payload = payload
+
+            def raise_for_status(self) -> None:
+                return None
+
+            def json(self) -> dict:
+                return self._payload
+
+        calls = 0
+        seen_formats: list[object] = []
+        valid_obj = json.dumps(
+            {
+                "questions": [
+                    {
+                        "kind": "choice",
+                        "prompt": "Which global exports functions in CommonJS?",
+                        "options": [{"id": "a", "label": "module.exports"}, {"id": "b", "label": "require.main"}],
+                        "answer": "a",
+                    }
+                ]
+            }
+        )
+
+        def fake_retry_bad_json(_url: str, json: dict, **_kwargs) -> FakeResp:  # type: ignore[override]
+            nonlocal calls
+            calls += 1
+            seen_formats.append(json.get("response_format"))
+            if calls == 1:
+                return FakeResp({"choices": [{"message": {"content": "invalid json {not valid"}}]})
+            return FakeResp({"choices": [{"message": {"content": valid_obj}}]})
+
+        res = ai_agent.generate_questions_with_ai(
+            skill="Node",
+            count=1,
+            overrides={
+                "ai_provider": "custom",
+                "ai_custom_base_url": "http://localhost:11434/v1",
+                "ai_key_custom": "ollama",
+                "ai_custom_model": "qwen2.5:3b",
+            },
+            http_post=fake_retry_bad_json,
+        )
+        self.assertEqual(calls, 2)
+        self.assertEqual(seen_formats, [{"type": "json_object"}, {"type": "json_object"}])
+        self.assertEqual(len(res["items"]), 1)
+
+    def test_skill_check_endpoint_and_canonical_resolution(self) -> None:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            old_db = backend_app.DB_PATH
+            old_force = backend_app.FORCE_SQLITE
+            old_replenish = backend_app.AUTO_REPLENISH_AI
+            backend_app.DB_PATH = Path(tmp) / "skill_check.sqlite"
+            backend_app.FORCE_SQLITE = True
+            backend_app.AUTO_REPLENISH_AI = False
+            try:
+                backend_app.init_db()
+                with TestClient(backend_app.app) as client:
+                    login = client.post("/api/auth/login", json={"password": backend_app.STAFF_PASSWORD, "portal": "admin"})
+                    headers = {"Authorization": f"Bearer {login.json()['token']}"}
+                    client.put("/api/admin/settings", headers=headers, json={"questionsPerSitting": 1})
+                    client.post(
+                        "/api/admin/questions/bulk",
+                        headers=headers,
+                        json={
+                            "skill": "node.js",
+                            "items": [
+                                {
+                                    "kind": "choice",
+                                    "prompt": "Which engine executes Node.js JavaScript?",
+                                    "options": [{"id": "a", "label": "V8"}, {"id": "b", "label": "SpiderMonkey"}],
+                                    "answer": "a",
+                                }
+                            ],
+                        },
+                    )
+                    client.post(
+                        "/api/admin/questions/bulk",
+                        headers=headers,
+                        json={
+                            "skill": "SQL",
+                            "items": [
+                                {
+                                    "kind": "choice",
+                                    "prompt": "Which command reads rows in SQL?",
+                                    "options": [{"id": "a", "label": "SELECT"}, {"id": "b", "label": "INSERT"}],
+                                    "answer": "a",
+                                }
+                            ],
+                        },
+                    )
+
+                    exact = client.get("/api/skills/check", params={"q": "sql"}).json()
+                    self.assertTrue(exact["exists"])
+                    self.assertTrue(exact["hasReadyQuestions"])
+                    self.assertEqual(exact["exactMatch"]["skill"], "SQL")
+
+                    alias = client.get("/api/skills/check", params={"q": "node"}).json()
+                    self.assertFalse(alias["exists"])
+                    self.assertEqual(alias["suggestions"][0]["skill"], "node.js")
+
+                    typo = client.get("/api/skills/check", params={"q": "sqll"}).json()
+                    self.assertFalse(typo["exists"])
+                    self.assertEqual(typo["suggestions"][0]["skill"], "SQL")
+
+                    # Canonical separator-collapsed variant ("Node JS") resolves to existing "node.js" cleanly
+                    prep = client.post("/api/skills/prepare", json={"skill": "Node JS", "needed": 1}).json()
+                    self.assertEqual(prep["status"], "ready")
+                    self.assertEqual(prep["skill"], "node.js")
+            finally:
+                backend_app.AUTO_REPLENISH_AI = old_replenish
+                backend_app.DB_PATH = old_db
+                backend_app.FORCE_SQLITE = old_force
+
 
 if __name__ == "__main__":
     unittest.main()

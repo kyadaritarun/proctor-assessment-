@@ -26,6 +26,7 @@ import {
 } from "./api";
 import { BULK_CSV_TEMPLATE, COMMON_SKILLS, parseBulkQuestions } from "./bulkQuestions";
 import { PROFILES } from "./profiles";
+import { analyzeSkillInput, type SkillCatalogEntry } from "./skillMatch";
 
 type AdminTab = "candidates" | "questions" | "invites" | "ai" | "audit";
 type CandidateFilter = "all" | "submitted" | "active";
@@ -257,6 +258,29 @@ export function AdminPanel() {
     }
     return map;
   }, [questions]);
+
+  const adminSkillCatalog = useMemo<SkillCatalogEntry[]>(() => {
+    const byLower = new Map<string, SkillCatalogEntry>();
+    for (const q of questions) {
+      const skill = (q.skill || "General").trim() || "General";
+      const key = skill.toLowerCase();
+      const curr = byLower.get(key) ?? { skill, count: 0, total: 0 };
+      curr.total = (curr.total ?? 0) + 1;
+      if (!q.assignedTo) curr.count += 1;
+      byLower.set(key, curr);
+    }
+    return Array.from(byLower.values()).sort((a, b) => a.skill.localeCompare(b.skill));
+  }, [questions]);
+
+  const customSkillCheck = useMemo(
+    () => analyzeSkillInput(customSkillInput, adminSkillCatalog),
+    [customSkillInput, adminSkillCatalog],
+  );
+
+  const aiSkillCheck = useMemo(
+    () => analyzeSkillInput(aiGenSkill, adminSkillCatalog),
+    [aiGenSkill, adminSkillCatalog],
+  );
 
   const allSkills = useMemo(() => {
     const seen = new Set<string>();
@@ -550,6 +574,43 @@ export function AdminPanel() {
                   <button type="button" className="quiet" onClick={addCustomSkill} disabled={!customSkillInput.trim()}>
                     + Add skill
                   </button>
+                  {customSkillCheck.query ? (
+                    <div className="skill-check-card compact-skill-check" role="status">
+                      <p
+                        className={
+                          customSkillCheck.exists
+                            ? customSkillCheck.hasReadyQuestions
+                              ? "skill-check-status exists"
+                              : "skill-check-status exhausted"
+                            : "skill-check-status missing"
+                        }
+                      >
+                        {customSkillCheck.exactMatch
+                          ? `"${customSkillCheck.exactMatch.skill}" already exists (${customSkillCheck.exactMatch.count} unused / ${customSkillCheck.exactMatch.total ?? 0} total).`
+                          : `"${customSkillCheck.query}" is not in database yet.`}
+                      </p>
+                      {customSkillCheck.suggestions.length > 0 ? (
+                        <div className="skill-suggest-row">
+                          <span className="skill-suggest-label">Are you searching for:</span>
+                          <div className="quick-skill-pills">
+                            {customSkillCheck.suggestions.map((item) => (
+                              <button
+                                key={item.skill}
+                                type="button"
+                                className="suggest-chip"
+                                onClick={() => {
+                                  selectSkillWorkspace(item.skill);
+                                  setCustomSkillInput("");
+                                }}
+                              >
+                                {item.skill} ({item.count} ready)
+                              </button>
+                            ))}
+                          </div>
+                        </div>
+                      ) : null}
+                    </div>
+                  ) : null}
                   <label className="per-sitting-box">
                     <span>Questions / student</span>
                     <input
@@ -1409,6 +1470,45 @@ export function AdminPanel() {
                     />
                   </label>
                 </div>
+
+                {aiSkillCheck.query ? (
+                  <div className="skill-check-card" role="status">
+                    <p
+                      className={
+                        aiSkillCheck.exists
+                          ? aiSkillCheck.hasReadyQuestions
+                            ? "skill-check-status exists"
+                            : "skill-check-status exhausted"
+                          : "skill-check-status missing"
+                      }
+                    >
+                      {aiSkillCheck.exactMatch
+                        ? `"${aiSkillCheck.exactMatch.skill}" exists in DB (${aiSkillCheck.exactMatch.count} unused of ${aiSkillCheck.exactMatch.total ?? 0} total).`
+                        : `"${aiSkillCheck.query}" is missing from DB — clicking Generate will create and save Q&As.`}
+                    </p>
+                    {aiSkillCheck.suggestions.length > 0 ? (
+                      <div className="skill-suggest-row">
+                        <span className="skill-suggest-label">
+                          {aiSkillCheck.exactMatch
+                            ? "Similar existing skills:"
+                            : "Are you searching for this skill?"}
+                        </span>
+                        <div className="quick-skill-pills">
+                          {aiSkillCheck.suggestions.map((item) => (
+                            <button
+                              key={item.skill}
+                              type="button"
+                              className="suggest-chip"
+                              onClick={() => setAiGenSkill(item.skill)}
+                            >
+                              {item.skill} ({item.count} ready / {item.total ?? 0})
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                    ) : null}
+                  </div>
+                ) : null}
 
                 {aiGenJob?.status === "processing" ? (
                   <div className="ai-processing-card" role="status">

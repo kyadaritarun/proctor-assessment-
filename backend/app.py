@@ -463,6 +463,141 @@ def normalize_skill_filter(raw: str | None) -> str | None:
     return clean[:60]
 
 
+SKILL_ALIAS_GROUPS: tuple[tuple[str, ...], ...] = (
+    ("sql", "mysql", "postgresql", "postgres", "psql", "tsql", "plsql"),
+    ("python", "py"),
+    ("javascript", "js", "ecmascript"),
+    ("typescript", "ts"),
+    ("node", "nodejs", "node.js"),
+    ("react", "reactjs", "react.js"),
+    ("express", "expressjs", "express.js"),
+    ("next", "nextjs", "next.js"),
+    ("vue", "vuejs", "vue.js"),
+    ("angular", "angularjs"),
+    ("nest", "nestjs", "nest.js"),
+    ("mongo", "mongodb"),
+    ("docker", "containers"),
+    ("kubernetes", "k8s"),
+    ("csharp", "c#", "dotnet", ".net"),
+    ("cpp", "c++"),
+    ("golang", "go"),
+    ("aws", "amazon web services"),
+    ("gcp", "google cloud"),
+)
+
+
+def _compact_skill(text: str) -> str:
+    return re.sub(r"[^a-z0-9+#]", "", text.lower())
+
+
+def _strip_js_suffix(token: str) -> str:
+    return token[:-2] if len(token) > 3 and token.endswith("js") else token
+
+
+def _alias_group_index(text: str) -> int:
+    clean = text.strip().lower()
+    squashed = _compact_skill(clean)
+    base = _strip_js_suffix(squashed)
+    for idx, grp in enumerate(SKILL_ALIAS_GROUPS):
+        if any(item == clean or _compact_skill(item) in {squashed, base} for item in grp):
+            return idx
+    return -1
+
+
+def _edit_distance(a: str, b: str) -> int:
+    if len(a) < len(b):
+        a, b = b, a
+    if not b:
+        return len(a)
+    prev = list(range(len(b) + 1))
+    for i, ch_a in enumerate(a, start=1):
+        curr = [i]
+        for j, ch_b in enumerate(b, start=1):
+            cost = 0 if ch_a == ch_b else 1
+            curr.append(min(prev[j] + 1, curr[j - 1] + 1, prev[j - 1] + cost))
+        prev = curr
+    return prev[-1]
+
+
+def _score_skill_match(query_raw: str, candidate_raw: str) -> int:
+    q_lower = query_raw.strip().lower()
+    c_lower = candidate_raw.strip().lower()
+    if not q_lower or not c_lower or q_lower == c_lower:
+        return 0
+    q_cmp = _compact_skill(q_lower)
+    c_cmp = _compact_skill(c_lower)
+    if not q_cmp or not c_cmp:
+        return 0
+    if q_cmp == c_cmp:
+        return 100
+    if _strip_js_suffix(q_cmp) == _strip_js_suffix(c_cmp):
+        return 92
+    q_grp = _alias_group_index(q_lower)
+    c_grp = _alias_group_index(c_lower)
+    if q_grp != -1 and q_grp == c_grp:
+        return 85
+    if c_lower.startswith(q_lower) or c_cmp.startswith(q_cmp):
+        return 75
+    if q_lower.startswith(c_lower) or q_cmp.startswith(c_cmp):
+        return 70
+    if len(q_cmp) >= 2 and (q_cmp in c_cmp or c_cmp in q_cmp):
+        return 60
+    max_len = max(len(q_cmp), len(c_cmp))
+    if len(q_cmp) >= 3 and max_len >= 3:
+        dist = _edit_distance(q_cmp, c_cmp)
+        if dist <= (1 if max_len <= 4 else 2):
+            return 50 - dist * 8
+    return 0
+
+
+def analyze_skill_in_db(conn, raw_query: str) -> dict[str, object]:  # type: ignore[no-untyped-def]
+    query = normalize_skill_filter(raw_query) or ""
+    rows = conn.execute(
+        """
+        SELECT MIN(skill) AS skill,
+               COUNT(*) AS total_count,
+               SUM(CASE WHEN assigned_to IS NULL THEN 1 ELSE 0 END) AS available_count
+        FROM questions
+        GROUP BY LOWER(skill)
+        ORDER BY MIN(skill)
+        """
+    ).fetchall()
+    catalog = [
+        {
+            "skill": str(r["skill"] or "General"),
+            "count": int(r["available_count"] or 0),
+            "total": int(r["total_count"] or 0),
+        }
+        for r in rows
+    ]
+    if not query:
+        return {"query": "", "exists": False, "hasReadyQuestions": False, "exactMatch": None, "suggestions": []}
+
+    q_lower = query.lower()
+    q_cmp = _compact_skill(q_lower)
+    exact = next((item for item in catalog if str(item["skill"]).strip().lower() == q_lower), None)
+    compact_match = None
+    if exact is None and q_cmp:
+        compact_match = next((item for item in catalog if _compact_skill(str(item["skill"])) == q_cmp), None)
+
+    scored: list[tuple[int, int, str, dict[str, object]]] = []
+    for item in catalog:
+        s = _score_skill_match(query, str(item["skill"]))
+        if s > 0:
+            boost = 5 if int(item["count"]) > 0 else 0
+            scored.append((s + boost, int(item["count"]), str(item["skill"]), item))
+    scored.sort(key=lambda tup: (-tup[0], -tup[1], tup[2].lower()))
+
+    return {
+        "query": query,
+        "exists": exact is not None,
+        "hasReadyQuestions": bool(exact and int(exact["count"]) > 0),
+        "exactMatch": exact,
+        "canonicalMatch": compact_match,
+        "suggestions": [tup[3] for tup in scored[:5]],
+    }
+
+
 def make_question_slug(skill: str, prompt: str, existing_ids: set[str]) -> str:
     base_parts = re.findall(r"[a-z0-9]+", f"{skill} {prompt}".lower())[:4]
     stem = "-".join(base_parts) or "item"
@@ -1577,6 +1712,16 @@ def _enqueue_ai_job(
     return out
 
 
+@app.get("/api/skills/check")
+def check_skill_status(q: str = "") -> dict[str, object]:
+    """Checks if a skill exists in DB and returns close matching skill suggestions."""
+    with lock:
+        conn = connect()
+        res = analyze_skill_in_db(conn, q)
+        conn.close()
+    return res
+
+
 @app.post("/api/skills/prepare")
 def prepare_skill_questions(body: SkillPrepareIn) -> dict[str, object]:
     """Ensures unused Q&As exist for a skill; starts background AI creation if missing/exhausted."""
@@ -1585,6 +1730,13 @@ def prepare_skill_questions(body: SkillPrepareIn) -> dict[str, object]:
         raise HTTPException(status_code=400, detail="Skill name is required")
     with lock:
         conn = connect()
+        check_info = analyze_skill_in_db(conn, skill_val)
+        exact = check_info.get("exactMatch")
+        canonical = check_info.get("canonicalMatch")
+        if exact and isinstance(exact, dict):
+            skill_val = str(exact["skill"])
+        elif canonical and isinstance(canonical, dict):
+            skill_val = str(canonical["skill"])
         available = int(
             conn.execute(
                 "SELECT COUNT(*) AS n FROM questions WHERE LOWER(skill) = LOWER(?) AND assigned_to IS NULL",
@@ -1650,7 +1802,7 @@ def stream_skill_job_status(job_id: str) -> StreamingResponse:
         yield f"data: {json.dumps(snap)}\n\n"
         if snap.get("status") in {"completed", "failed"}:
             return
-        deadline = time.monotonic() + 180.0
+        deadline = time.monotonic() + 420.0
         while time.monotonic() < deadline:
             changed = False
             with _AI_JOB_COND:
@@ -2220,6 +2372,14 @@ def create_attempt(body: AttemptIn) -> AttemptOut:
                 conn.execute("UPDATE invites SET used_count = used_count + 1 WHERE code = ?", (invite_code,))
             if profile_id not in PROFILES:
                 raise HTTPException(status_code=400, detail="Unknown security level")
+            if skill_val:
+                check_info = analyze_skill_in_db(conn, skill_val)
+                exact = check_info.get("exactMatch")
+                canonical = check_info.get("canonicalMatch")
+                if exact and isinstance(exact, dict):
+                    skill_val = str(exact["skill"])
+                elif canonical and isinstance(canonical, dict):
+                    skill_val = str(canonical["skill"])
             duration_ms = PROFILE_DURATION_MS[profile_id]
             question_order = build_question_order(conn, attempt_id, candidate_name, skill_val, limit_count)
             conn.execute(

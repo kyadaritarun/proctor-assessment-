@@ -320,7 +320,7 @@ export function subscribeSkillJob(
         .catch(() => undefined);
     };
     poll();
-    timer = window.setInterval(poll, 1500);
+    timer = window.setInterval(poll, 2500);
   };
 
   if (typeof EventSource !== "undefined") {

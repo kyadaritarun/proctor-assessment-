@@ -1882,3 +1882,65 @@ textarea { min-height: 180px; resize: vertical; }
   .dock-stack { position: static; }
   .cam-dock { margin-left: auto; }
 }
+
+.skill-check-card {
+  display: grid;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid #d7e0ea;
+  background: #f8fafc;
+}
+
+.compact-skill-check {
+  flex-basis: 100%;
+}
+
+.skill-check-status {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.4;
+}
+
+.skill-check-status.exists {
+  color: #1e6b48;
+}
+
+.skill-check-status.exhausted {
+  color: #8a5a00;
+}
+
+.skill-check-status.missing {
+  color: #0e2744;
+}
+
+.skill-suggest-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.skill-suggest-label {
+  font-size: 12px;
+  font-weight: 600;
+  color: #4b5c6e;
+}
+
+.suggest-chip {
+  padding: 5px 10px;
+  border-radius: 999px;
+  border: 1px solid #9ab4cf;
+  background: #eef4fb;
+  color: #0e2744;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.suggest-chip:hover {
+  background: #0e2744;
+  border-color: #0e2744;
+  color: #fff;
+}

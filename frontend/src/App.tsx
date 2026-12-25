@@ -27,6 +27,7 @@ import { evaluateIntegrity, type IntegrityEvent } from "./integrity";
 import { ProctorConsole } from "./ProctorConsole";
 import { profileById, type ProfileId } from "./profiles";
 import { EXAM_TITLE, type ExamQuestion } from "./questions";
+import { analyzeSkillInput } from "./skillMatch";
 import { StaffGate } from "./StaffGate";
 import { EventSyncQueue, type QueuedEvent } from "./syncQueue";
 import { useMonitor } from "./useMonitor";
@@ -125,6 +126,10 @@ function CandidateRoom() {
   const [availableSkills, setAvailableSkills] = useState<HealthSkill[]>([]);
   const [selectedSkill, setSelectedSkill] = useState("");
   const [customSkillMode, setCustomSkillMode] = useState(false);
+  const skillAnalysis = useMemo(
+    () => analyzeSkillInput(selectedSkill, availableSkills),
+    [selectedSkill, availableSkills],
+  );
   const [aiJob, setAiJob] = useState<AiJobStatus | null>(null);
   const [aiTargetStep, setAiTargetStep] = useState<"check" | "exam" | null>(null);
   const [aiReadyNote, setAiReadyNote] = useState("");
@@ -671,6 +676,9 @@ function CandidateRoom() {
 
     try {
       const prep = await prepareSkill(targetSkill, 1);
+      if (!inviteInfo?.skill && prep.skill) {
+        setSelectedSkill(prep.skill);
+      }
       if (prep.status === "ready") {
         await refreshHealth();
         setPhase("check");
@@ -1199,6 +1207,7 @@ function CandidateRoom() {
                         if (availableSkills.some((s) => s.skill === selectedSkill)) {
                           setSelectedSkill("");
                         }
+                        void refreshHealth();
                       } else {
                         setCustomSkillMode(false);
                         setSelectedSkill(val);
@@ -1228,6 +1237,9 @@ function CandidateRoom() {
                         value={selectedSkill}
                         maxLength={60}
                         disabled={Boolean(aiJob)}
+                        onFocus={() => {
+                          if (serverOk) void refreshHealth();
+                        }}
                         onChange={(event) => {
                           setSelectedSkill(event.target.value);
                           setInviteError("");
@@ -1235,6 +1247,58 @@ function CandidateRoom() {
                         }}
                       />
                     </label>
+                    {skillAnalysis.query ? (
+                      <div className="skill-check-card" role="status" aria-live="polite">
+                        {skillAnalysis.exactMatch ? (
+                          <p
+                            className={
+                              skillAnalysis.hasReadyQuestions
+                                ? "skill-check-status exists"
+                                : "skill-check-status exhausted"
+                            }
+                          >
+                            {skillAnalysis.hasReadyQuestions
+                              ? `Already exists: "${skillAnalysis.exactMatch.skill}" has ${skillAnalysis.exactMatch.count} unused question(s) ready — instant start.`
+                              : `"${skillAnalysis.exactMatch.skill}" exists in database (0 unused of ${skillAnalysis.exactMatch.total ?? 0}) — Continue will generate fresh Q&As.`}
+                          </p>
+                        ) : (
+                          <p className="skill-check-status missing">
+                            "{skillAnalysis.query}" is not in database yet —{" "}
+                            {skillAnalysis.suggestions.length > 0
+                              ? "pick a matching existing skill below or click Continue to generate new Q&As."
+                              : "click Continue to generate Q&As automatically."}
+                          </p>
+                        )}
+                        {skillAnalysis.suggestions.length > 0 ? (
+                          <div className="skill-suggest-row">
+                            <span className="skill-suggest-label">
+                              {skillAnalysis.exactMatch
+                                ? "Similar existing skills:"
+                                : "Are you searching for this skill?"}
+                            </span>
+                            <div className="quick-skill-pills">
+                              {skillAnalysis.suggestions.map((item) => (
+                                <button
+                                  key={item.skill}
+                                  type="button"
+                                  className="suggest-chip"
+                                  disabled={Boolean(aiJob)}
+                                  onClick={() => {
+                                    setSelectedSkill(item.skill);
+                                    setCustomSkillMode(item.count === 0);
+                                    setInviteError("");
+                                    setAiReadyNote("");
+                                  }}
+                                >
+                                  {item.skill} ({item.count} ready
+                                  {item.total ? ` / ${item.total}` : ""})
+                                </button>
+                              ))}
+                            </div>
+                          </div>
+                        ) : null}
+                      </div>
+                    ) : null}
                     <div className="quick-skill-pills">
                       {["SQL", "Python", "Java", "React"].map((quick) => (
                         <button

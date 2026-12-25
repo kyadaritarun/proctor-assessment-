@@ -171,6 +171,7 @@ def _build_prompt(
     exclude_prompts: list[str],
     written_target: int | None = None,
     focus_hint: str | None = None,
+    wrap_object: bool = False,
 ) -> tuple[str, str]:
     if written_target is None:
         written_target = 2 if count >= 20 else (1 if count >= 4 else 0)
@@ -181,6 +182,15 @@ def _build_prompt(
         trimmed = [f"- {p[:90]}" for p in exclude_prompts[-20:]]
         avoid_block = "\nDo NOT repeat or paraphrase:\n" + "\n".join(trimmed)
     focus_line = f"- Topic focus: {focus_hint}.\n" if focus_hint else ""
+    schema_line = (
+        'Return strictly a JSON object with a "questions" array:\n'
+        '{"questions":[{"kind":"choice","prompt":"...","options":[{"id":"a","label":"..."},{"id":"b","label":"..."},'
+        '{"id":"c","label":"..."},{"id":"d","label":"..."}],"answer":"a"}]}'
+        if wrap_object
+        else 'Return strictly a JSON array:\n'
+        '[{"kind":"choice","prompt":"...","options":[{"id":"a","label":"..."},{"id":"b","label":"..."},'
+        '{"id":"c","label":"..."},{"id":"d","label":"..."}],"answer":"a"}]'
+    )
 
     system_msg = (
         "You are a senior technical & operational assessment author. "
@@ -191,23 +201,73 @@ def _build_prompt(
         f"{focus_line}"
         f"- Exactly {choice_target} MCQs (`kind`: \"choice\") and {written_target} open scenario(s) (`kind`: \"written\").\n"
         "- For each MCQ: 4 concise options (\"a\",\"b\",\"c\",\"d\", under 15 words each) and verified \"answer\".\n"
-        "- Keep stems concise (1-2 sentences) with zero duplicate concepts.\n"
+        "- Escape all internal quotes cleanly and keep stems concise (1-2 sentences).\n"
         f"{avoid_block}\n"
-        'Return strictly a JSON array:\n'
-        '[{"kind":"choice","prompt":"...","options":[{"id":"a","label":"..."},{"id":"b","label":"..."},'
-        '{"id":"c","label":"..."},{"id":"d","label":"..."}],"answer":"a"}]'
+        f"{schema_line}"
     )
     return system_msg, user_msg
 
 
-def parse_generated_items(raw_text: str, skill: str, max_items: int) -> list[dict[str, object]]:
+def _parse_json_lenient(raw_text: str) -> Any:
     cleaned = _clean_json_text(raw_text)
-    parsed: Any = json.loads(cleaned)
+    try:
+        return json.loads(cleaned)
+    except json.JSONDecodeError as first_err:
+        # Remove trailing commas before closing brackets/braces (common LLM glitch)
+        repaired = re.sub(r",\s*([}\]])", r"\1", cleaned)
+        try:
+            return json.loads(repaired)
+        except json.JSONDecodeError:
+            pass
+
+        # Try extracting outermost JSON array or object block
+        for open_ch, close_ch in (("[", "]"), ("{", "}")):
+            start = repaired.find(open_ch)
+            end = repaired.rfind(close_ch)
+            if start != -1 and end > start:
+                try:
+                    return json.loads(repaired[start : end + 1])
+                except json.JSONDecodeError:
+                    pass
+
+        # Last-resort salvage: decode every intact {...} question object individually
+        decoder = json.JSONDecoder()
+        salvaged: list[dict[str, Any]] = []
+        pos = 0
+        length = len(repaired)
+        while pos < length:
+            brace = repaired.find("{", pos)
+            if brace == -1:
+                break
+            try:
+                obj, end_pos = decoder.raw_decode(repaired, brace)
+                if isinstance(obj, dict) and ("prompt" in obj or "question" in obj):
+                    salvaged.append(obj)
+                    pos = end_pos
+                    continue
+                if isinstance(obj, dict) and any(isinstance(v, list) for v in obj.values()):
+                    return obj
+            except json.JSONDecodeError:
+                pass
+            pos = brace + 1
+        if salvaged:
+            return salvaged
+        raise first_err
+
+
+def parse_generated_items(raw_text: str, skill: str, max_items: int) -> list[dict[str, object]]:
+    parsed: Any = _parse_json_lenient(raw_text)
     if isinstance(parsed, dict):
         for candidate_key in ("questions", "items", "data"):
             if isinstance(parsed.get(candidate_key), list):
                 parsed = parsed[candidate_key]
                 break
+        else:
+            first_list = next((v for v in parsed.values() if isinstance(v, list)), None)
+            if first_list is not None:
+                parsed = first_list
+            elif "prompt" in parsed or "question" in parsed:
+                parsed = [parsed]
     if not isinstance(parsed, list):
         raise ValueError("AI response did not contain a JSON list of questions.")
 
@@ -362,6 +422,8 @@ def _call_openai_compatible(
     user_msg: str,
     http_post: Callable[..., Any] | None = None,
     timeout_sec: float = 45.0,
+    force_json_object: bool = False,
+    temperature: float = 0.4,
 ) -> tuple[str, str]:
     endpoint = base_url.rstrip("/")
     if not endpoint.endswith("/chat/completions"):
@@ -370,24 +432,37 @@ def _call_openai_compatible(
         "Authorization": f"Bearer {api_key}",
         "Content-Type": "application/json",
     }
-    payload = {
-        "model": model,
-        "messages": [
-            {"role": "system", "content": system_msg},
-            {"role": "user", "content": user_msg},
-        ],
-        "temperature": 0.4,
-        "max_tokens": 4096,
-    }
     attempts = 2 if timeout_sec >= 120.0 else 3
-    data = _post_json(
-        endpoint,
-        headers,
-        payload,
-        http_post=http_post,
-        max_attempts=attempts,
-        timeout_sec=timeout_sec,
-    )
+    use_json_format = force_json_object
+    data: dict[str, Any] | None = None
+    for try_format in ([True, False] if use_json_format else [False]):
+        payload: dict[str, Any] = {
+            "model": model,
+            "messages": [
+                {"role": "system", "content": system_msg},
+                {"role": "user", "content": user_msg},
+            ],
+            "temperature": temperature,
+            "max_tokens": 4096,
+        }
+        if try_format:
+            payload["response_format"] = {"type": "json_object"}
+        try:
+            data = _post_json(
+                endpoint,
+                headers,
+                payload,
+                http_post=http_post,
+                max_attempts=attempts,
+                timeout_sec=timeout_sec,
+            )
+            break
+        except httpx.HTTPStatusError as exc:
+            if exc.response.status_code == 400 and try_format:
+                continue
+            raise
+    if data is None:
+        raise ValueError("AI provider failed without response.")
     choices = data.get("choices") or []
     if not choices:
         raise ValueError("AI provider returned no completion choices.")
@@ -522,6 +597,8 @@ def _call_provider_once(
     http_post: Callable[..., Any] | None = None,
     model_override: str | None = None,
     timeout_sec: float = 45.0,
+    force_json_object: bool = False,
+    temperature: float = 0.4,
 ) -> tuple[str, str]:
     api_key = info["apiKey"]
     model = (model_override or info["model"]).strip()
@@ -529,7 +606,15 @@ def _call_provider_once(
     if pid == "gemini" or (pid == "antigravity" and not base_url):
         return _call_gemini(api_key, model, system_msg, user_msg, http_post=http_post)
     return _call_openai_compatible(
-        base_url, api_key, model, system_msg, user_msg, http_post=http_post, timeout_sec=timeout_sec
+        base_url,
+        api_key,
+        model,
+        system_msg,
+        user_msg,
+        http_post=http_post,
+        timeout_sec=timeout_sec,
+        force_json_object=force_json_object,
+        temperature=temperature,
     )
 
 
@@ -545,35 +630,71 @@ def _run_batch_request(
     model_override: str,
     timeout_sec: float = 45.0,
 ) -> tuple[list[dict[str, object]], str]:
+    local_ollama = _is_local_ollama(pid, info["baseUrl"])
     system_msg, user_msg = _build_prompt(
         skill,
         ask_count,
         avoid_list,
         written_target=written_want,
         focus_hint=focus_hint,
+        wrap_object=local_ollama,
     )
-    try:
-        raw_text, model_used = _call_provider_once(
-            pid, info, system_msg, user_msg, http_post=http_post, model_override=model_override, timeout_sec=timeout_sec
-        )
-    except Exception as batch_exc:
-        is_transient = isinstance(batch_exc, httpx.TransportError) or (
-            isinstance(batch_exc, httpx.HTTPStatusError)
-            and batch_exc.response.status_code in TRANSIENT_HTTP_CODES
-        )
-        if isinstance(batch_exc, httpx.TimeoutException) and timeout_sec >= 120.0:
-            is_transient = False
-        if is_transient and ask_count > 6:
-            small_count = 6
-            small_sys, small_user = _build_prompt(
-                skill, small_count, avoid_list, written_target=min(1, written_want), focus_hint=focus_hint
-            )
+    last_parse_err: Exception | None = None
+    for parse_try in range(2):
+        temp = 0.4 if parse_try == 0 else 0.15
+        try:
             raw_text, model_used = _call_provider_once(
-                pid, info, small_sys, small_user, http_post=http_post, model_override=model_override, timeout_sec=timeout_sec
+                pid,
+                info,
+                system_msg,
+                user_msg,
+                http_post=http_post,
+                model_override=model_override,
+                timeout_sec=timeout_sec,
+                force_json_object=local_ollama,
+                temperature=temp,
             )
-            return parse_generated_items(raw_text, skill, small_count), model_used
-        raise
-    return parse_generated_items(raw_text, skill, ask_count), model_used
+        except Exception as batch_exc:
+            is_transient = isinstance(batch_exc, httpx.TransportError) or (
+                isinstance(batch_exc, httpx.HTTPStatusError)
+                and batch_exc.response.status_code in TRANSIENT_HTTP_CODES
+            )
+            if isinstance(batch_exc, httpx.TimeoutException) and timeout_sec >= 120.0:
+                is_transient = False
+            if is_transient and ask_count > 6:
+                small_count = 6
+                small_sys, small_user = _build_prompt(
+                    skill,
+                    small_count,
+                    avoid_list,
+                    written_target=min(1, written_want),
+                    focus_hint=focus_hint,
+                    wrap_object=local_ollama,
+                )
+                raw_text, model_used = _call_provider_once(
+                    pid,
+                    info,
+                    small_sys,
+                    small_user,
+                    http_post=http_post,
+                    model_override=model_override,
+                    timeout_sec=timeout_sec,
+                    force_json_object=local_ollama,
+                    temperature=0.2,
+                )
+                return parse_generated_items(raw_text, skill, small_count), model_used
+            raise
+
+        try:
+            return parse_generated_items(raw_text, skill, ask_count), model_used
+        except (json.JSONDecodeError, ValueError) as exc:
+            last_parse_err = exc
+            if parse_try == 0:
+                continue
+            raise
+    if last_parse_err is not None:
+        raise last_parse_err
+    raise ValueError("AI batch parsing failed.")
 
 
 def generate_questions_with_ai(
