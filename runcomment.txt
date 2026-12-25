@@ -10,3 +10,23 @@ npm run dev
 # make .exe
 
 npx electron-builder --win
+
+# Stop and remove Ollama model (qwen2.5:7b) on VPS (187.77.188.152)
+
+ssh testuser@187.77.188.152
+
+# 1) Check what is running / loaded in RAM
+ollama ps
+ollama list
+
+# 2) Immediately stop model CPU & free RAM
+ollama stop qwen2.5:7b
+# (or stop any active run immediately: sudo systemctl restart ollama)
+# (or turn Ollama completely off:     sudo systemctl stop ollama)
+
+# 3) Permanently delete qwen2.5:7b (~4.7 GB) from VPS disk
+ollama rm qwen2.5:7b
+
+# 4) Verify it is gone & switch backend back to qwen2.5:3b in #/admin or .env
+ollama list
+# AI_CUSTOM_MODEL=qwen2.5:3b

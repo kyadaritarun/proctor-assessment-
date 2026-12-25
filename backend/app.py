@@ -113,6 +113,7 @@ LOGIN_MAX_ATTEMPTS = max(3, env_int("PROCTOR_LOGIN_MAX_ATTEMPTS", 10))
 LOGIN_WINDOW_SEC = max(30, env_int("PROCTOR_LOGIN_WINDOW_SEC", 300))
 ENCRYPT_SNAPSHOTS = env_bool("PROCTOR_ENCRYPT_SNAPSHOTS", True)
 QUESTIONS_PER_ATTEMPT_DEFAULT = max(0, env_int("PROCTOR_QUESTIONS_PER_ATTEMPT", 30))
+AUTO_REPLENISH_AI = env_bool("PROCTOR_AI_AUTO_REPLENISH", True)
 SERVER_HOST = os.environ.get("HOST") or os.environ.get("PROCTOR_HOST", "127.0.0.1")
 SERVER_PORT = env_int("PORT", env_int("PROCTOR_PORT", 8000))
 CORS_ORIGINS = [
@@ -1403,6 +1404,9 @@ def _run_ai_job(job_id: str, skill: str, requested_count: int, provider_override
             exclude_prompts=exclude_prompts,
             overrides=overrides,
             http_post=AI_HTTP_POST,
+            on_progress=lambda done, total: _update_ai_job_progress(
+                job_id, f"Generating {skill} Q&As... ({done}/{total} ready)"
+            ),
         )
         items: list[dict[str, object]] = result["items"]  # type: ignore[assignment]
         provider_used = str(result["provider"])
@@ -1537,7 +1541,7 @@ def _enqueue_ai_job(
                 """,
                 (clean_skill,),
             ).fetchone()
-            if existing and (now_utc() - parse_time(existing["created_at"])) < timedelta(minutes=3):
+            if existing and (now_utc() - parse_time(existing["created_at"])) < timedelta(minutes=10):
                 out = _ai_job_out(conn, existing["id"])
                 conn.close()
                 return out
@@ -2160,6 +2164,36 @@ def export_events(authorization: str | None = Header(default=None)) -> Response:
     )
 
 
+def _maybe_replenish_skill(skill_val: str | None) -> None:
+    if not AUTO_REPLENISH_AI or not skill_val:
+        return
+    try:
+        with lock:
+            conn = connect()
+            avail = int(
+                conn.execute(
+                    "SELECT COUNT(*) AS n FROM questions WHERE LOWER(skill) = LOWER(?) AND assigned_to IS NULL",
+                    (skill_val,),
+                ).fetchone()["n"]
+            )
+            per_sitting = get_questions_per_sitting(conn)
+            overrides = load_ai_overrides(conn)
+            cfg = ai_agent.resolve_ai_config(overrides)
+            summary = ai_agent.provider_public_summary(overrides)
+            conn.close()
+
+        if not summary["anyConfigured"]:
+            return
+        ai_default = int(cfg["defaultCount"])
+        threshold = min(per_sitting, ai_default) if per_sitting > 0 else ai_default
+        if avail >= threshold:
+            return
+        batch_size = max(ai_default, threshold - avail, 1)
+        _enqueue_ai_job(skill_val, batch_size, actor="auto_replenish")
+    except Exception:
+        return
+
+
 @app.post("/api/attempts", response_model=AttemptOut)
 def create_attempt(body: AttemptIn) -> AttemptOut:
     invite_code = body.inviteCode.strip().upper() if body.inviteCode else None
@@ -2217,6 +2251,7 @@ def create_attempt(body: AttemptIn) -> AttemptOut:
             raise
         finally:
             conn.close()
+    _maybe_replenish_skill(skill_val)
     return attempt
 
 

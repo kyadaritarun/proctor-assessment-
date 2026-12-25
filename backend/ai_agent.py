@@ -307,6 +307,7 @@ def _post_json(
     http_post: Callable[..., Any] | None = None,
     max_attempts: int = 2,
     retry_delay: float | None = None,
+    timeout_sec: float = 45.0,
 ) -> dict[str, Any]:
     delay_base = (0.0 if http_post is not None else 0.35) if retry_delay is None else retry_delay
     attempts = max(1, max_attempts)
@@ -315,11 +316,11 @@ def _post_json(
     for attempt in range(attempts):
         try:
             if http_post is not None:
-                resp = http_post(url, headers=headers, json=payload, timeout=45.0)
+                resp = http_post(url, headers=headers, json=payload, timeout=timeout_sec)
                 resp.raise_for_status()
                 return resp.json()
             client = _get_http_client()
-            resp = client.post(url, headers=headers, json=payload, timeout=45.0)
+            resp = client.post(url, headers=headers, json=payload, timeout=timeout_sec)
             resp.raise_for_status()
             return resp.json()
         except httpx.HTTPStatusError as exc:
@@ -328,7 +329,13 @@ def _post_json(
                 _retry_sleep(attempt, exc.response.headers.get("retry-after"), delay_base)
                 continue
             raise
-        except (httpx.TimeoutException, httpx.TransportError) as exc:
+        except httpx.TimeoutException as exc:
+            last_exc = exc
+            if timeout_sec < 120.0 and attempt + 1 < attempts:
+                _retry_sleep(attempt, None, delay_base)
+                continue
+            raise
+        except httpx.TransportError as exc:
             last_exc = exc
             if attempt + 1 < attempts:
                 _retry_sleep(attempt, None, delay_base)
@@ -340,6 +347,13 @@ def _post_json(
     raise RuntimeError("HTTP POST failed without response.")
 
 
+def _is_local_ollama(pid: str, base_url: str) -> bool:
+    if pid not in {"custom", "antigravity"} or not base_url:
+        return False
+    lower = base_url.lower()
+    return ":11434" in lower or "ollama" in lower or "127.0.0.1" in lower or "localhost" in lower
+
+
 def _call_openai_compatible(
     base_url: str,
     api_key: str,
@@ -347,6 +361,7 @@ def _call_openai_compatible(
     system_msg: str,
     user_msg: str,
     http_post: Callable[..., Any] | None = None,
+    timeout_sec: float = 45.0,
 ) -> tuple[str, str]:
     endpoint = base_url.rstrip("/")
     if not endpoint.endswith("/chat/completions"):
@@ -362,9 +377,17 @@ def _call_openai_compatible(
             {"role": "user", "content": user_msg},
         ],
         "temperature": 0.4,
-        "max_tokens": 8192,
+        "max_tokens": 4096,
     }
-    data = _post_json(endpoint, headers, payload, http_post=http_post, max_attempts=3)
+    attempts = 2 if timeout_sec >= 120.0 else 3
+    data = _post_json(
+        endpoint,
+        headers,
+        payload,
+        http_post=http_post,
+        max_attempts=attempts,
+        timeout_sec=timeout_sec,
+    )
     choices = data.get("choices") or []
     if not choices:
         raise ValueError("AI provider returned no completion choices.")
@@ -498,13 +521,16 @@ def _call_provider_once(
     user_msg: str,
     http_post: Callable[..., Any] | None = None,
     model_override: str | None = None,
+    timeout_sec: float = 45.0,
 ) -> tuple[str, str]:
     api_key = info["apiKey"]
     model = (model_override or info["model"]).strip()
     base_url = info["baseUrl"]
     if pid == "gemini" or (pid == "antigravity" and not base_url):
         return _call_gemini(api_key, model, system_msg, user_msg, http_post=http_post)
-    return _call_openai_compatible(base_url, api_key, model, system_msg, user_msg, http_post=http_post)
+    return _call_openai_compatible(
+        base_url, api_key, model, system_msg, user_msg, http_post=http_post, timeout_sec=timeout_sec
+    )
 
 
 def _run_batch_request(
@@ -517,6 +543,7 @@ def _run_batch_request(
     focus_hint: str | None,
     http_post: Callable[..., Any] | None,
     model_override: str,
+    timeout_sec: float = 45.0,
 ) -> tuple[list[dict[str, object]], str]:
     system_msg, user_msg = _build_prompt(
         skill,
@@ -527,20 +554,22 @@ def _run_batch_request(
     )
     try:
         raw_text, model_used = _call_provider_once(
-            pid, info, system_msg, user_msg, http_post=http_post, model_override=model_override
+            pid, info, system_msg, user_msg, http_post=http_post, model_override=model_override, timeout_sec=timeout_sec
         )
     except Exception as batch_exc:
-        is_transient = isinstance(batch_exc, (httpx.TimeoutException, httpx.TransportError)) or (
+        is_transient = isinstance(batch_exc, httpx.TransportError) or (
             isinstance(batch_exc, httpx.HTTPStatusError)
             and batch_exc.response.status_code in TRANSIENT_HTTP_CODES
         )
+        if isinstance(batch_exc, httpx.TimeoutException) and timeout_sec >= 120.0:
+            is_transient = False
         if is_transient and ask_count > 6:
             small_count = 6
             small_sys, small_user = _build_prompt(
                 skill, small_count, avoid_list, written_target=min(1, written_want), focus_hint=focus_hint
             )
             raw_text, model_used = _call_provider_once(
-                pid, info, small_sys, small_user, http_post=http_post, model_override=model_override
+                pid, info, small_sys, small_user, http_post=http_post, model_override=model_override, timeout_sec=timeout_sec
             )
             return parse_generated_items(raw_text, skill, small_count), model_used
         raise
@@ -553,8 +582,9 @@ def generate_questions_with_ai(
     exclude_prompts: list[str] | None = None,
     overrides: dict[str, str] | None = None,
     http_post: Callable[..., Any] | None = None,
+    on_progress: Callable[[int, int], None] | None = None,
 ) -> dict[str, object]:
-    """Generates validated Q&As for `skill` using concurrent mini-batches (up to 50 items)."""
+    """Generates validated Q&As for `skill` using concurrent mini-batches (or sequential CPU-safe mode for local Ollama)."""
     cfg = resolve_ai_config(overrides)
     providers: dict[str, dict[str, str]] = cfg["providers"]  # type: ignore[assignment]
     preferred = str(cfg["preferredProvider"])
@@ -581,11 +611,13 @@ def generate_questions_with_ai(
     for pid in configured_order:
         info = providers[pid]
         active_model = info["model"]
+        local_cpu = _is_local_ollama(pid, info["baseUrl"])
+        req_timeout = 180.0 if local_cpu else 45.0
+        chunk_limit = 5 if local_cpu else 10
         collected: list[dict[str, object]] = []
         avoid_list = list(exclude_prompts or [])
         seen_norms = {p.strip().casefold() for p in avoid_list}
         try:
-            chunk_limit = 10
             chunk_sizes: list[int] = []
             rem = target_count
             while rem > 0:
@@ -606,14 +638,44 @@ def generate_questions_with_ai(
                 batch_specs[0] = (sz0, min(sz0, w0 + written_rem), f0)
 
             batch_errors: list[Exception] = []
-            batch_results: list[tuple[list[dict[str, object]], str] | None] = [None] * len(batch_specs)
 
-            if len(batch_specs) == 1:
-                sz, w, focus = batch_specs[0]
-                batch_results[0] = _run_batch_request(
-                    pid, info, skill, sz, w, avoid_list, focus, http_post, active_model
-                )
+            if local_cpu or len(batch_specs) == 1:
+                for sz, w, focus in batch_specs:
+                    if len(collected) >= target_count:
+                        break
+                    try:
+                        items_here, model_used = _run_batch_request(
+                            pid,
+                            info,
+                            skill,
+                            sz,
+                            w,
+                            list(avoid_list),
+                            focus,
+                            http_post,
+                            active_model,
+                            timeout_sec=req_timeout,
+                        )
+                        active_model = model_used
+                        for item in items_here:
+                            p_str = str(item["prompt"])
+                            norm = p_str.strip().casefold()
+                            if norm in seen_norms:
+                                continue
+                            seen_norms.add(norm)
+                            avoid_list.append(p_str)
+                            collected.append(item)
+                            if len(collected) >= target_count:
+                                break
+                        if on_progress is not None:
+                            on_progress(len(collected), target_count)
+                    except Exception as exc:
+                        batch_errors.append(exc)
+                        if not collected:
+                            raise
+                        break
             else:
+                batch_results: list[tuple[list[dict[str, object]], str] | None] = [None] * len(batch_specs)
                 with ThreadPoolExecutor(max_workers=min(3, len(batch_specs))) as pool:
                     futures = [
                         pool.submit(
@@ -627,6 +689,7 @@ def generate_questions_with_ai(
                             focus,
                             http_post,
                             active_model,
+                            req_timeout,
                         )
                         for sz, w, focus in batch_specs
                     ]
@@ -636,35 +699,44 @@ def generate_questions_with_ai(
                         except Exception as exc:
                             batch_errors.append(exc)
 
-            for entry in batch_results:
-                if entry is None:
-                    continue
-                items_here, model_used = entry
-                active_model = model_used
-                for item in items_here:
-                    p_str = str(item["prompt"])
-                    norm = p_str.strip().casefold()
-                    if norm in seen_norms:
+                for entry in batch_results:
+                    if entry is None:
                         continue
-                    seen_norms.add(norm)
-                    avoid_list.append(p_str)
-                    collected.append(item)
+                    items_here, model_used = entry
+                    active_model = model_used
+                    for item in items_here:
+                        p_str = str(item["prompt"])
+                        norm = p_str.strip().casefold()
+                        if norm in seen_norms:
+                            continue
+                        seen_norms.add(norm)
+                        avoid_list.append(p_str)
+                        collected.append(item)
+                        if len(collected) >= target_count:
+                            break
                     if len(collected) >= target_count:
                         break
-                if len(collected) >= target_count:
-                    break
 
             if not collected:
                 if batch_errors:
                     raise batch_errors[0]
                 raise ValueError("AI provider returned only duplicate questions.")
 
-            # Quick single top-up pass if parallel deduplication or a dropped chunk left a shortfall
-            if len(collected) < target_count and len(batch_specs) > 1:
-                shortfall = min(10, target_count - len(collected))
+            # Quick single top-up pass if deduplication or a dropped chunk left a shortfall
+            if len(collected) < target_count and (local_cpu or len(batch_specs) > 1):
+                shortfall = min(chunk_limit, target_count - len(collected))
                 try:
                     topup_items, model_used = _run_batch_request(
-                        pid, info, skill, shortfall, 0, avoid_list, None, http_post, active_model
+                        pid,
+                        info,
+                        skill,
+                        shortfall,
+                        0,
+                        list(avoid_list),
+                        None,
+                        http_post,
+                        active_model,
+                        timeout_sec=req_timeout,
                     )
                     active_model = model_used
                     for item in topup_items:
@@ -677,6 +749,8 @@ def generate_questions_with_ai(
                         collected.append(item)
                         if len(collected) >= target_count:
                             break
+                    if on_progress is not None:
+                        on_progress(len(collected), target_count)
                 except Exception:
                     pass
 

@@ -179,8 +179,10 @@ class ClockAndSecurityTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
             old_db = backend_app.DB_PATH
             old_force = backend_app.FORCE_SQLITE
+            old_replenish = backend_app.AUTO_REPLENISH_AI
             backend_app.DB_PATH = Path(tmp) / "skills.sqlite"
             backend_app.FORCE_SQLITE = True
+            backend_app.AUTO_REPLENISH_AI = False
             try:
                 backend_app.init_db()
                 with TestClient(backend_app.app) as client:
@@ -320,6 +322,7 @@ class ClockAndSecurityTests(unittest.TestCase):
                     self.assertEqual(res_csv.status_code, 200)
                     self.assertIn("Grace", res_csv.text)
             finally:
+                backend_app.AUTO_REPLENISH_AI = old_replenish
                 backend_app.DB_PATH = old_db
                 backend_app.FORCE_SQLITE = old_force
 
@@ -327,8 +330,10 @@ class ClockAndSecurityTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
             old_db = backend_app.DB_PATH
             old_force = backend_app.FORCE_SQLITE
+            old_replenish = backend_app.AUTO_REPLENISH_AI
             backend_app.DB_PATH = Path(tmp) / "unique.sqlite"
             backend_app.FORCE_SQLITE = True
+            backend_app.AUTO_REPLENISH_AI = False
             try:
                 backend_app.init_db()
                 with TestClient(backend_app.app) as client:
@@ -425,6 +430,7 @@ class ClockAndSecurityTests(unittest.TestCase):
                     )
                     self.assertEqual(s3_retry.status_code, 200)
             finally:
+                backend_app.AUTO_REPLENISH_AI = old_replenish
                 backend_app.DB_PATH = old_db
                 backend_app.FORCE_SQLITE = old_force
 
@@ -483,11 +489,14 @@ class ClockAndSecurityTests(unittest.TestCase):
             )
 
         ai_env_keys = (
+            "PROCTOR_AI_PROVIDER",
             "ANTIGRAVITY_API_KEY",
             "GROQ_API_KEY",
             "OPENAI_API_KEY",
             "GEMINI_API_KEY",
             "AI_CUSTOM_API_KEY",
+            "AI_CUSTOM_BASE_URL",
+            "AI_CUSTOM_MODEL",
         )
         saved_env = {k: os.environ.pop(k, None) for k in ai_env_keys}
 
@@ -495,9 +504,11 @@ class ClockAndSecurityTests(unittest.TestCase):
             old_db = backend_app.DB_PATH
             old_force = backend_app.FORCE_SQLITE
             old_transport = backend_app.AI_HTTP_POST
+            old_replenish = backend_app.AUTO_REPLENISH_AI
             backend_app.DB_PATH = Path(tmp) / "ai_test.sqlite"
             backend_app.FORCE_SQLITE = True
             backend_app.AI_HTTP_POST = fake_post
+            backend_app.AUTO_REPLENISH_AI = False
             try:
                 backend_app.init_db()
                 with TestClient(backend_app.app) as client:
@@ -587,6 +598,7 @@ class ClockAndSecurityTests(unittest.TestCase):
             finally:
                 for thread in list(backend_app._active_ai_threads):
                     thread.join(timeout=1.0)
+                backend_app.AUTO_REPLENISH_AI = old_replenish
                 backend_app.AI_HTTP_POST = old_transport
                 backend_app.DB_PATH = old_db
                 backend_app.FORCE_SQLITE = old_force
@@ -727,9 +739,11 @@ class ClockAndSecurityTests(unittest.TestCase):
             old_db = backend_app.DB_PATH
             old_force = backend_app.FORCE_SQLITE
             old_transport = backend_app.AI_HTTP_POST
+            old_replenish = backend_app.AUTO_REPLENISH_AI
             backend_app.DB_PATH = Path(tmp) / "thirty.sqlite"
             backend_app.FORCE_SQLITE = True
             backend_app.AI_HTTP_POST = fake_post
+            backend_app.AUTO_REPLENISH_AI = False
             try:
                 backend_app.init_db()
                 with TestClient(backend_app.app) as client:
@@ -786,6 +800,7 @@ class ClockAndSecurityTests(unittest.TestCase):
             finally:
                 for thread in list(backend_app._active_ai_threads):
                     thread.join(timeout=1.0)
+                backend_app.AUTO_REPLENISH_AI = old_replenish
                 backend_app.AI_HTTP_POST = old_transport
                 backend_app.DB_PATH = old_db
                 backend_app.FORCE_SQLITE = old_force
@@ -988,6 +1003,183 @@ class ClockAndSecurityTests(unittest.TestCase):
             finally:
                 for thread in list(backend_app._active_ai_threads):
                     thread.join(timeout=1.0)
+                backend_app.AI_HTTP_POST = old_transport
+                backend_app.DB_PATH = old_db
+                backend_app.FORCE_SQLITE = old_force
+
+    def test_local_ollama_runs_sequential_5q_batches_with_180s_timeout(self) -> None:
+        class FakeResp:
+            def __init__(self, payload: dict) -> None:
+                self._payload = payload
+
+            def raise_for_status(self) -> None:
+                return None
+
+            def json(self) -> dict:
+                return self._payload
+
+        seen_timeouts: list[float] = []
+        active_calls = 0
+        max_concurrent = 0
+        next_idx = 0
+        dumps_fn = json.dumps
+
+        def fake_ollama_post(url: str, json: dict, timeout: float = 0.0, **_kwargs) -> FakeResp:  # type: ignore[override]
+            nonlocal active_calls, max_concurrent, next_idx
+            active_calls += 1
+            max_concurrent = max(max_concurrent, active_calls)
+            try:
+                seen_timeouts.append(timeout)
+                self.assertIn("/v1/chat/completions", url)
+                self.assertEqual(json.get("model"), "qwen2.5:7b")
+                items = [
+                    {
+                        "kind": "choice",
+                        "prompt": f"Local Ollama question #{i}?",
+                        "options": [{"id": "a", "label": "Yes"}, {"id": "b", "label": "No"}],
+                        "answer": "a",
+                    }
+                    for i in range(next_idx + 1, next_idx + 6)
+                ]
+                next_idx += 5
+                return FakeResp({"choices": [{"message": {"content": dumps_fn(items)}}]})
+            finally:
+                active_calls -= 1
+
+        progress_updates: list[tuple[int, int]] = []
+        res = ai_agent.generate_questions_with_ai(
+            skill="Linux",
+            count=12,
+            overrides={
+                "ai_provider": "custom",
+                "ai_custom_base_url": "http://localhost:11434/v1",
+                "ai_key_custom": "ollama",
+                "ai_custom_model": "qwen2.5:7b",
+            },
+            http_post=fake_ollama_post,
+            on_progress=lambda done, total: progress_updates.append((done, total)),
+        )
+        self.assertEqual(max_concurrent, 1)
+        self.assertEqual(len(seen_timeouts), 3)  # 5 + 5 + 2
+        self.assertTrue(all(t == 180.0 for t in seen_timeouts))
+        self.assertEqual(len(res["items"]), 12)
+        self.assertEqual(progress_updates, [(5, 12), (10, 12), (12, 12)])
+
+    def test_create_attempt_auto_replenishes_low_pool_in_background(self) -> None:
+        class FakeResp:
+            def __init__(self, payload: dict) -> None:
+                self._payload = payload
+
+            def raise_for_status(self) -> None:
+                return None
+
+            def json(self) -> dict:
+                return self._payload
+
+        replenish_json = json.dumps(
+            [
+                {
+                    "kind": "choice",
+                    "prompt": f"Auto replenished SQL question #{i}?",
+                    "options": [{"id": "a", "label": "Select"}, {"id": "b", "label": "Drop"}],
+                    "answer": "a",
+                }
+                for i in range(1, 3)
+            ]
+        )
+
+        def fake_post(_url: str, **_kwargs) -> FakeResp:
+            return FakeResp({"choices": [{"message": {"content": replenish_json}}]})
+
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            old_db = backend_app.DB_PATH
+            old_force = backend_app.FORCE_SQLITE
+            old_transport = backend_app.AI_HTTP_POST
+            old_replenish = backend_app.AUTO_REPLENISH_AI
+            backend_app.DB_PATH = Path(tmp) / "replenish.sqlite"
+            backend_app.FORCE_SQLITE = True
+            backend_app.AI_HTTP_POST = fake_post
+            backend_app.AUTO_REPLENISH_AI = True
+            try:
+                backend_app.init_db()
+                with TestClient(backend_app.app) as client:
+                    login = client.post("/api/auth/login", json={"password": backend_app.STAFF_PASSWORD, "portal": "admin"})
+                    headers = {"Authorization": f"Bearer {login.json()['token']}"}
+                    client.put(
+                        "/api/admin/settings",
+                        headers=headers,
+                        json={"questionsPerSitting": 2},
+                    )
+                    client.put(
+                        "/api/admin/ai-settings",
+                        headers=headers,
+                        json={
+                            "preferredProvider": "custom",
+                            "defaultCount": 2,
+                            "customBaseUrl": "http://localhost:11434/v1",
+                            "customApiKey": "ollama",
+                            "customModel": "qwen2.5:7b",
+                        },
+                    )
+                    client.post(
+                        "/api/admin/questions/bulk",
+                        headers=headers,
+                        json={
+                            "skill": "SQL",
+                            "items": [
+                                {
+                                    "id": f"seed-{idx}",
+                                    "kind": "choice",
+                                    "prompt": f"Seed SQL question {idx}?",
+                                    "options": [{"id": "a", "label": "Yes"}, {"id": "b", "label": "No"}],
+                                    "answer": "a",
+                                }
+                                for idx in range(1, 3)
+                            ],
+                        },
+                    )
+
+                    # Student 1 takes the 2 seeded questions; unused SQL drops to 0 -> triggers background replenish
+                    s1 = client.post(
+                        "/api/attempts",
+                        json={
+                            "candidateName": "First Student",
+                            "profileId": "hiring",
+                            "skill": "SQL",
+                            "examTitle": "SQL Exam",
+                            "durationMs": 1_200_000,
+                        },
+                    )
+                    self.assertEqual(s1.status_code, 200)
+
+                    # Wait briefly for background auto_replenish job to save fresh questions
+                    avail = 0
+                    for _ in range(50):
+                        h = client.get("/api/health").json()
+                        avail = next((s["count"] for s in h["skills"] if s["skill"] == "SQL"), 0)
+                        if avail >= 2:
+                            break
+                        time.sleep(0.05)
+                    self.assertEqual(avail, 2)
+
+                    # Student 2 starts immediately with zero overlap
+                    s2 = client.post(
+                        "/api/attempts",
+                        json={
+                            "candidateName": "Second Student",
+                            "profileId": "hiring",
+                            "skill": "SQL",
+                            "examTitle": "SQL Exam",
+                            "durationMs": 1_200_000,
+                        },
+                    )
+                    self.assertEqual(s2.status_code, 200)
+                    audit = client.get("/api/admin/audit", headers=headers).json()
+                    self.assertTrue(any(r["actor"] == "auto_replenish" for r in audit))
+            finally:
+                for thread in list(backend_app._active_ai_threads):
+                    thread.join(timeout=1.0)
+                backend_app.AUTO_REPLENISH_AI = old_replenish
                 backend_app.AI_HTTP_POST = old_transport
                 backend_app.DB_PATH = old_db
                 backend_app.FORCE_SQLITE = old_force
