@@ -13,6 +13,8 @@ from PIL import Image, ImageFilter, ImageStat
 
 import ai_agent
 
+_OCR_ENGINE = None
+
 PAN_RE = re.compile(r"\b[A-Z]{5}[0-9]{4}[A-Z]\b")
 AADHAAR_RE = re.compile(r"\b\d{4}\s?\d{4}\s?\d{4}\b")
 PAN_HINTS = (
@@ -213,6 +215,35 @@ def _classify_with_openai(base_url: str, api_key: str, model: str, image_b64: st
     return parse_model_json(content)
 
 
+def _ocr_engine():
+    global _OCR_ENGINE
+    if _OCR_ENGINE is None:
+        from rapidocr_onnxruntime import RapidOCR
+
+        _OCR_ENGINE = RapidOCR()
+    return _OCR_ENGINE
+
+
+def read_card_text(image: Image.Image) -> str:
+    try:
+        result, _ = _ocr_engine()(image)
+    except Exception:
+        return ""
+    lines: list[str] = []
+    if result:
+        for item in result:
+            if len(item) >= 2 and item[1]:
+                lines.append(str(item[1]))
+    return "\n".join(lines)
+
+
+def classify_with_ocr(image: Image.Image) -> dict[str, object] | None:
+    text = read_card_text(image)
+    if not text.strip():
+        return None
+    return classify_ocr_text(text)
+
+
 def classify_with_vision(image: Image.Image, overrides: dict[str, str] | None = None) -> dict[str, object]:
     image_b64, mime = _jpeg_payload(image)
     last_error: Exception | None = None
@@ -228,8 +259,8 @@ def classify_with_vision(image: Image.Image, overrides: dict[str, str] | None = 
             last_error = exc
             continue
     if last_error:
-        raise ValueError("The ID could not be checked. Upload a clearer photo of the PAN or Aadhaar card.") from last_error
-    raise ValueError("The ID could not be checked. Upload a clearer photo of the PAN or Aadhaar card.")
+        raise ValueError("The ID checker could not finish. Try the same photo again.") from last_error
+    raise ValueError("The ID checker could not finish. Try the same photo again.")
 
 
 def analyze_id_proof(shot: str, overrides: dict[str, str] | None = None) -> dict[str, object]:
@@ -241,4 +272,12 @@ def analyze_id_proof(shot: str, overrides: dict[str, str] | None = None) -> dict
             "documentType": "other",
             "message": "The photo is too dark, bright, or blurry. Upload a clear photo of the PAN or Aadhaar card.",
         }
-    return classify_with_vision(image, overrides)
+    ocr_result = classify_with_ocr(image)
+    if ocr_result and ocr_result.get("ok"):
+        return ocr_result
+    try:
+        return classify_with_vision(image, overrides)
+    except ValueError:
+        if ocr_result:
+            return ocr_result
+        raise

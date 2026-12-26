@@ -22,11 +22,56 @@ export async function openCamera(deviceId?: string): Promise<MediaStream> {
   });
 }
 
+export const ENTIRE_SCREEN_MESSAGE = "Share the entire screen. A Chrome tab or a window is not enough.";
+
+export function isEntireScreenShare(
+  settings: { displaySurface?: string; width?: number; height?: number },
+  screenSize: { width: number; height: number },
+): boolean {
+  if (settings.displaySurface === "monitor") return true;
+  if (settings.displaySurface === "window" || settings.displaySurface === "browser") return false;
+  const width = settings.width ?? 0;
+  const height = settings.height ?? 0;
+  return width >= screenSize.width * 0.9 && height >= screenSize.height * 0.9;
+}
+
 export async function openScreen(): Promise<MediaStream> {
-  return navigator.mediaDevices.getDisplayMedia({
-    video: { frameRate: 4 },
-    audio: false,
-  });
+  let stream: MediaStream;
+  try {
+    stream = await navigator.mediaDevices.getDisplayMedia({
+      video: {
+        frameRate: 4,
+        displaySurface: "monitor",
+      },
+      audio: false,
+      preferCurrentTab: false,
+      selfBrowserSurface: "exclude",
+      surfaceSwitching: "exclude",
+      monitorTypeSurfaces: "include",
+    } as DisplayMediaStreamOptions);
+  } catch (error) {
+    if (error instanceof DOMException && (error.name === "NotAllowedError" || error.name === "AbortError")) {
+      throw error;
+    }
+    stream = await navigator.mediaDevices.getDisplayMedia({
+      video: {
+        frameRate: 4,
+        displaySurface: "monitor",
+      },
+      audio: false,
+    });
+  }
+  const track = stream.getVideoTracks()[0];
+  const settings = track?.getSettings() ?? {};
+  const screenSize = {
+    width: window.screen.width * (window.devicePixelRatio || 1),
+    height: window.screen.height * (window.devicePixelRatio || 1),
+  };
+  if (!track || !isEntireScreenShare(settings, screenSize)) {
+    stream.getTracks().forEach((item) => item.stop());
+    throw new Error(ENTIRE_SCREEN_MESSAGE);
+  }
+  return stream;
 }
 
 export function recordStream(stream: MediaStream, timesliceMs: number, onChunk: (blob: Blob) => void): MediaRecorder {

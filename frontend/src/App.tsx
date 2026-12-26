@@ -10,6 +10,7 @@ import {
   postEvent,
   postLiveView,
   postRoomScan,
+  postRoomFrame,
   postScreenChunk,
   prepareSkill,
   saveAnswers,
@@ -47,7 +48,7 @@ import { VerifyStep, type VerifiedIdentity } from "./VerifyStep";
 import { IdCheckStep } from "./IdCheckStep";
 import { RoomCamera } from "./RoomCamera";
 import { RoomStep, type RoomReady } from "./RoomStep";
-import { openScreen, recordStream, snapVideo } from "./sessionMedia";
+import { ENTIRE_SCREEN_MESSAGE, openScreen, recordStream, snapVideo } from "./sessionMedia";
 
 type Phase = "start" | "idcheck" | "check" | "rules" | "verify" | "room" | "exam" | "done";
 type IdentityState = "verified" | "mismatch" | "unverified";
@@ -133,7 +134,9 @@ function CandidateRoom() {
   const [idCheckId, setIdCheckId] = useState("");
   const [roomReady, setRoomReady] = useState<RoomReady | null>(null);
   const [screenLost, setScreenLost] = useState(false);
+  const [screenShareError, setScreenShareError] = useState("");
   const [roomLost, setRoomLost] = useState(false);
+  const [roomShot, setRoomShot] = useState("");
   const [questionCount, setQuestionCount] = useState(0);
   const [totalQuestionCount, setTotalQuestionCount] = useState(0);
   const [aiConfigured, setAiConfigured] = useState(false);
@@ -197,6 +200,9 @@ function CandidateRoom() {
   const screenRecorderRef = useRef<MediaRecorder | null>(null);
   const screenVideoRef = useRef<HTMLVideoElement | null>(null);
   const roomSessionRef = useRef("");
+  const roomTokenRef = useRef("");
+  const roomStreamRef = useRef<MediaStream | null>(null);
+  const roomVideoRef = useRef<HTMLVideoElement | null>(null);
   const continueAfterIdRef = useRef(false);
 
   const desktop = useMemo(() => desktopBridge(), []);
@@ -375,22 +381,30 @@ function CandidateRoom() {
         void postScreenChunk(attemptId, blob).catch(() => undefined);
       });
     };
-    void startShare().catch(() => {
+    void startShare().catch((error) => {
       setScreenLost(true);
-      postDesk("screen_share_off", "flag", "Share the exam screen to continue.", "Screen sharing was not started.");
+      setScreenShareError(error instanceof Error && error.message ? error.message : ENTIRE_SCREEN_MESSAGE);
+      postDesk("screen_share_off", "flag", "Share the entire screen to continue.", "Screen sharing was not started.");
     });
     const liveId = window.setInterval(() => {
       const faceShot = snapVideo(examVideoRef.current);
       const screenShot = snapVideo(screenVideoRef.current, 480, 270);
       void postLiveView(attemptId, { faceShot, screenShot }).catch(() => undefined);
       const sessionId = roomSessionRef.current;
+      const localRoomShot = snapVideo(roomVideoRef.current);
+      if (localRoomShot && sessionId && roomTokenRef.current) {
+        void postRoomFrame(sessionId, roomTokenRef.current, localRoomShot).catch(() => undefined);
+      }
       if (sessionId) {
         void getRoomSession(sessionId)
           .then((session) => {
             setRoomLost(!session.live);
+            setRoomShot(session.shot ?? localRoomShot ?? "");
             if (session.shot) void postLiveView(attemptId, { roomShot: session.shot }).catch(() => undefined);
           })
           .catch(() => setRoomLost(true));
+      } else if (localRoomShot) {
+        setRoomShot(localRoomShot);
       }
     }, 2000);
     return () => {
@@ -406,6 +420,9 @@ function CandidateRoom() {
     if (phase === "exam") return;
     screenStreamRef.current?.getTracks().forEach((track) => track.stop());
     screenStreamRef.current = null;
+    roomStreamRef.current?.getTracks().forEach((track) => track.stop());
+    roomStreamRef.current = null;
+    roomVideoRef.current = null;
   }, [phase]);
 
   const faceHold = Boolean(frame?.banner?.startsWith("Face not in frame") || frame?.banner?.startsWith("Exam paused"));
@@ -828,8 +845,8 @@ function CandidateRoom() {
     if (profile.id !== "practice" && !screenStreamRef.current) {
       try {
         screenStreamRef.current = await openScreen();
-      } catch {
-        setStartError("Share this screen to start the sitting.");
+      } catch (error) {
+        setStartError(error instanceof Error && error.message ? error.message : ENTIRE_SCREEN_MESSAGE);
         return;
       }
     }
@@ -902,6 +919,17 @@ function CandidateRoom() {
       setNotice("");
       setRestored(false);
       roomSessionRef.current = sittingRoom?.roomSessionId ?? "";
+      roomTokenRef.current = sittingRoom?.roomToken ?? "";
+      if (sittingRoom?.roomStream) {
+        roomStreamRef.current = sittingRoom.roomStream;
+        const roomVideo = document.createElement("video");
+        roomVideo.muted = true;
+        roomVideo.playsInline = true;
+        roomVideo.srcObject = sittingRoom.roomStream;
+        void roomVideo.play().catch(() => undefined);
+        roomVideoRef.current = roomVideo;
+      }
+      setRoomShot(sittingRoom?.roomShot ?? "");
       setScreenLost(false);
       setRoomLost(profile.id !== "practice" && !sittingRoom);
       setPhase("exam");
@@ -1027,6 +1055,12 @@ function CandidateRoom() {
     else void leaveBrowserExamLock();
     screenStreamRef.current?.getTracks().forEach((track) => track.stop());
     screenStreamRef.current = null;
+    roomStreamRef.current?.getTracks().forEach((track) => track.stop());
+    roomStreamRef.current = null;
+    roomVideoRef.current = null;
+    roomSessionRef.current = "";
+    roomTokenRef.current = "";
+    setRoomShot("");
     setScreenShareNonce(0);
     setBrowserDisplays(1);
     reset();
@@ -1158,8 +1192,9 @@ function CandidateRoom() {
           {screenLost && profile.id !== "practice" ? (
             <div className="fs-lock" role="dialog" aria-modal="true" aria-label="Screen share required">
               <div className="fs-card">
-                <h2>Share the exam screen</h2>
-                <p>A real sitting records this screen. Share it to continue.</p>
+                <h2>Share the entire screen</h2>
+                <p>Choose Entire screen. A Chrome tab or a window cannot be used for a real sitting.</p>
+                {screenShareError ? <p className="error">{screenShareError}</p> : null}
                 <button
                   type="button"
                   className="primary"
@@ -1169,12 +1204,16 @@ function CandidateRoom() {
                         screenStreamRef.current?.getTracks().forEach((track) => track.stop());
                         screenStreamRef.current = opened;
                         setScreenLost(false);
+                        setScreenShareError("");
                         setScreenShareNonce((value) => value + 1);
                       })
-                      .catch(() => setScreenLost(true));
+                      .catch((error) => {
+                        setScreenLost(true);
+                        setScreenShareError(error instanceof Error && error.message ? error.message : ENTIRE_SCREEN_MESSAGE);
+                      });
                   }}
                 >
-                  Share screen
+                  Share entire screen
                 </button>
               </div>
             </div>
@@ -1252,7 +1291,18 @@ function CandidateRoom() {
           </section>
           <aside className="live-col">
             <div className="dock-stack">
+              <p className="dock-label">Laptop camera</p>
               <Camera attach={attachExamVideo} dock camera={metrics.camera} microphone={metrics.microphone} warning={dockWarning} />
+              {profile.id !== "practice" ? (
+                <figure className="room-dock">
+                  <figcaption>Phone room camera</figcaption>
+                  {roomShot ? (
+                    <img src={roomShot} alt="Phone room camera view" />
+                  ) : (
+                    <div className="room-dock-empty">Waiting for the phone camera</div>
+                  )}
+                </figure>
+              ) : null}
               <ul className="hud-list" aria-label="Proctoring status">
                 <li>
                   <span>Camera</span>
@@ -1527,7 +1577,7 @@ function CandidateRoom() {
               ) : requireDesktop && !desktop ? (
                 <p className="quiet-note">This centre currently requires the Windows app for a real sitting.</p>
               ) : (
-                <p className="quiet-note">A real sitting runs in this browser. Use one screen, stay in fullscreen, and share the exam screen.</p>
+                <p className="quiet-note">A real sitting runs in this browser. Use one screen, stay in fullscreen, and share the entire screen.</p>
               )}
               {inviteError ? <p className="error">{inviteError}</p> : null}
               {serverOk && questionCount === 0 && !selectedSkill.trim() && !aiJob ? (
@@ -1699,11 +1749,11 @@ function CandidateRoom() {
                 <li>The camera stays on, and the microphone listens for sound. It does not write down the words.</li>
                 <li>A still image is saved when identity verifies or a flag is raised, encrypted at rest, and deleted after {snapshotDays} days.</li>
                 <li>Leaving this window, closing the camera, phones/books in frame, copy, paste, shortcuts, and extra screens are written into your log.</li>
-                <li>Stay in fullscreen on one screen. Share the exam screen for the whole sitting.</li>
+                <li>Stay in fullscreen on one screen. Share the entire screen for the whole sitting. A Chrome tab or a window is not enough.</li>
                 <li>The clock belongs to the server. Changing the time on this computer does not add time.</li>
                 <li>After you submit, you can read the log of what was recorded. The log does not change the marked score by itself.</li>
-                <li>A real sitting records the screen, keeps a live camera for the proctor, and needs a room scan plus a second room camera.</li>
-                <li>Flags are evidence. A person reviews them. Reaching the flag count does not close the exam by itself.</li>
+                <li>A real sitting records the entire screen, keeps the laptop camera on the face, and needs a room scan plus a phone room camera. The exam page shows both camera views.</li>
+                <li>Flags are evidence. A person reviews them. Flags do not log you out and do not close the exam by themselves. A proctor can pause or end the sitting.</li>
               </ol>
               <label className="consent">
                 <input type="checkbox" checked={consent} onChange={(event) => setConsent(event.target.checked)} />

@@ -1,11 +1,13 @@
 import { useEffect, useRef, useState } from "react";
-import { createRoomSession, getRoomSession } from "./api";
+import { createRoomSession, getRoomSession, postRoomFrame } from "./api";
 import { listVideoDevices, openCamera, recordClip, snapVideo } from "./sessionMedia";
 
 export interface RoomReady {
   roomSessionId: string;
+  roomToken: string;
   roomScan: Blob;
   roomShot?: string;
+  roomStream?: MediaStream | null;
 }
 
 interface RoomStepProps {
@@ -20,7 +22,9 @@ export function RoomStep({ faceStream, onBack, onReady }: RoomStepProps) {
   const [sessionId, setSessionId] = useState("");
   const [token, setToken] = useState("");
   const [phoneLive, setPhoneLive] = useState(false);
+  const [phoneShot, setPhoneShot] = useState("");
   const [secondLive, setSecondLive] = useState(false);
+  const handedOffRef = useRef(false);
   const [scanDone, setScanDone] = useState(false);
   const [scanBlob, setScanBlob] = useState<Blob | null>(null);
   const [busy, setBusy] = useState(false);
@@ -37,17 +41,36 @@ export function RoomStep({ faceStream, onBack, onReady }: RoomStepProps) {
 
   useEffect(() => {
     if (!sessionId) return;
-    const id = window.setInterval(() => {
+    const pull = () => {
       void getRoomSession(sessionId)
-        .then((session) => setPhoneLive(session.live))
-        .catch(() => setPhoneLive(false));
-    }, 2000);
+        .then((session) => {
+          setPhoneLive(session.live);
+          setPhoneShot(session.shot ?? "");
+        })
+        .catch(() => {
+          setPhoneLive(false);
+          setPhoneShot("");
+        });
+    };
+    pull();
+    const id = window.setInterval(pull, 2000);
     return () => window.clearInterval(id);
   }, [sessionId]);
 
   useEffect(() => {
+    if (!secondLive || !sessionId || !token) return;
+    const id = window.setInterval(() => {
+      const shot = snapVideo(roomVideoRef.current);
+      if (shot) void postRoomFrame(sessionId, token, shot).catch(() => undefined);
+    }, 2000);
+    return () => window.clearInterval(id);
+  }, [secondLive, sessionId, token]);
+
+  useEffect(() => {
     return () => {
-      roomStreamRef.current?.getTracks().forEach((track) => track.stop());
+      if (!handedOffRef.current) {
+        roomStreamRef.current?.getTracks().forEach((track) => track.stop());
+      }
     };
   }, []);
 
@@ -122,7 +145,20 @@ export function RoomStep({ faceStream, onBack, onReady }: RoomStepProps) {
           <input type="text" readOnly value={phoneLink} aria-label="Phone room camera link" />
         </label>
       ) : null}
-      <video ref={roomVideoRef} autoPlay playsInline muted className="room-phone-video" aria-label="Second room camera" />
+      <div className="room-preview-grid">
+        <figure className="room-preview">
+          <figcaption>Phone room camera</figcaption>
+          {phoneShot ? (
+            <img className="room-phone-video" src={phoneShot} alt="Phone room camera view" />
+          ) : (
+            <div className="room-phone-empty">Open the phone link. This view shows what the phone sees.</div>
+          )}
+        </figure>
+        <figure className="room-preview">
+          <figcaption>Second camera on this computer</figcaption>
+          <video ref={roomVideoRef} autoPlay playsInline muted className="room-phone-video" aria-label="Second room camera" />
+        </figure>
+      </div>
       <p className="quiet-note">
         Room scan: {scanDone ? "saved" : "not yet"}. Room camera: {roomReady ? "live" : "waiting"}.
       </p>
@@ -131,13 +167,16 @@ export function RoomStep({ faceStream, onBack, onReady }: RoomStepProps) {
         <button
           type="button"
           className="primary"
-          disabled={!scanDone || !roomReady || !scanBlob || !sessionId}
+          disabled={!scanDone || !roomReady || !scanBlob || !sessionId || !token}
           onClick={() => {
-            if (!scanBlob || !sessionId) return;
+            if (!scanBlob || !sessionId || !token) return;
+            handedOffRef.current = Boolean(roomStreamRef.current);
             onReady({
               roomSessionId: sessionId,
+              roomToken: token,
               roomScan: scanBlob,
-              roomShot: snapVideo(roomVideoRef.current),
+              roomShot: phoneShot || snapVideo(roomVideoRef.current),
+              roomStream: roomStreamRef.current,
             });
           }}
         >

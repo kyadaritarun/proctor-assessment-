@@ -230,7 +230,7 @@ html.exam-browser-lock .exam-shell textarea {
 .exam-body {
   flex: 1;
   display: grid;
-  grid-template-columns: 232px minmax(0, 1fr) 200px;
+  grid-template-columns: 232px minmax(0, 1fr) 220px;
   min-height: 0;
 }
 
@@ -241,6 +241,51 @@ html.exam-browser-lock .exam-shell textarea {
 .verify-img {
   width: 100%;
   max-width: 420px;
+  background: #0e2744;
+  border-radius: 8px;
+}
+
+.room-preview-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 12px;
+  margin: 12px 0;
+}
+
+.room-preview {
+  margin: 0;
+}
+
+.room-preview figcaption,
+.dock-label,
+.room-dock figcaption {
+  margin: 0 0 6px;
+  font-size: 12px;
+  font-weight: 700;
+}
+
+.room-phone-empty,
+.room-dock-empty {
+  min-height: 112px;
+  display: grid;
+  place-items: center;
+  padding: 12px;
+  background: #0e2744;
+  color: #d7e4f2;
+  border-radius: 8px;
+  font-size: 12px;
+  text-align: center;
+}
+
+.room-dock {
+  width: 168px;
+  margin: 10px 0 0;
+}
+
+.room-dock img {
+  width: 100%;
+  height: 112px;
+  object-fit: cover;
   background: #0e2744;
   border-radius: 8px;
 }

@@ -28,6 +28,12 @@ class IdProofTests(unittest.TestCase):
         self.assertFalse(other["ok"])
         self.assertEqual(other["documentType"], "other")
 
+        pan_with_india = id_proof.classify_ocr_text(
+            "INCOME TAX DEPARTMENT GOVERNMENT OF INDIA SAMPLE NAME ABCDE1234F"
+        )
+        self.assertTrue(pan_with_india["ok"])
+        self.assertEqual(pan_with_india["documentType"], "pan")
+
     def test_model_json_requires_a_readable_pan_or_aadhaar(self) -> None:
         accepted = id_proof.result_from_model({"document": "pan", "readable": True, "reason": "card"})
         self.assertTrue(accepted["ok"])
