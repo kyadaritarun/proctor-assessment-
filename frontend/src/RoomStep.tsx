@@ -56,6 +56,8 @@ export function RoomStep({ faceStream, onBack, onReady }: RoomStepProps) {
   const handedOffRef = useRef(false);
   const [scanDone, setScanDone] = useState(false);
   const [scanBlob, setScanBlob] = useState<Blob | null>(null);
+  const [scanSec, setScanSec] = useState(0);
+  const [camMode, setCamMode] = useState<"phone" | "wired">("phone");
   const [copiedLink, setCopiedLink] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -178,7 +180,7 @@ export function RoomStep({ faceStream, onBack, onReady }: RoomStepProps) {
       const faceId = faceStream?.getVideoTracks()[0]?.getSettings().deviceId;
       const other = devices.find((device) => device.deviceId && device.deviceId !== faceId);
       if (!other) {
-        setError("No second camera was found on this computer. Open the phone link instead.");
+        setError("No second camera was found on this computer. Use the phone QR code instead.");
         return;
       }
       const stream = await openCamera(other.deviceId);
@@ -189,8 +191,9 @@ export function RoomStep({ faceStream, onBack, onReady }: RoomStepProps) {
         await roomVideoRef.current.play().catch(() => undefined);
       }
       setSecondLive(true);
+      setCamMode("wired");
     } catch {
-      setError("The second camera could not be opened. Use the phone link.");
+      setError("The second camera could not be opened. Use the phone QR code instead.");
     }
   }
 
@@ -200,7 +203,11 @@ export function RoomStep({ faceStream, onBack, onReady }: RoomStepProps) {
       return;
     }
     setBusy(true);
+    setScanSec(1);
     setError("");
+    const timer = window.setInterval(() => {
+      setScanSec((prev) => (prev < 10 ? prev + 1 : 10));
+    }, 1000);
     try {
       const blob = await recordClip(faceStream, 10_000);
       if (blob.size < 1000) throw new Error("empty");
@@ -209,129 +216,322 @@ export function RoomStep({ faceStream, onBack, onReady }: RoomStepProps) {
     } catch {
       setError("The room scan did not record. Keep the camera on and try again.");
     } finally {
+      window.clearInterval(timer);
+      setScanSec(0);
       setBusy(false);
     }
   }
 
   const roomReady = phoneLive || secondLive;
+  const readyToContinue = Boolean(scanDone && roomReady && scanBlob && sessionId && token);
 
   return (
-    <div className="room-step space-y-5">
+    <div className="grid gap-5">
+      {/* Header + status pills matching Step 1 / Step 2 SaaS layout */}
       <div className="flex flex-wrap items-start justify-between gap-3">
-        <div>
-          <h2>Room &amp; environment check</h2>
-          <p>Pan the laptop camera around your desk, walls, and floor for 10 seconds, then pair a secondary room camera.</p>
+        <div className="grid gap-1">
+          <span className="text-[11px] font-bold uppercase tracking-wider text-blue-700">
+            Room &amp; environment · Step 5
+          </span>
+          <h2 className="m-0 text-xl font-bold tracking-tight text-[#0e2744]">Room &amp; desk verification</h2>
+          <p className="m-0 max-w-xl text-sm text-slate-600">
+            Record a quick 10-second pan of your workspace and pair one secondary room camera to unlock your exam.
+          </p>
         </div>
         <div className="flex flex-wrap items-center gap-2 text-xs font-semibold">
-          <span className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 ${scanDone ? "border-emerald-200 bg-emerald-50 text-emerald-700" : "border-slate-200 bg-slate-50 text-slate-600"}`}>
-            <span className={`h-1.5 w-1.5 rounded-full ${scanDone ? "bg-emerald-500" : "bg-slate-400"}`} />
-            {scanDone ? "Room scan saved" : "10s scan pending"}
+          <span
+            className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 ${
+              scanDone
+                ? "border-emerald-200 bg-emerald-50 text-emerald-700"
+                : busy
+                  ? "border-blue-200 bg-blue-50 text-blue-700"
+                  : "border-slate-200 bg-slate-50 text-slate-600"
+            }`}
+          >
+            <span
+              className={`h-1.5 w-1.5 rounded-full ${
+                scanDone ? "bg-emerald-500" : busy ? "bg-blue-600" : "bg-slate-400"
+              }`}
+            />
+            {scanDone ? "360° scan saved" : busy ? `Recording ${scanSec}s / 10s` : "10s scan pending"}
           </span>
-          <span className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 ${roomReady ? "border-emerald-200 bg-emerald-50 text-emerald-700" : "border-amber-200 bg-amber-50 text-amber-800"}`}>
+          <span
+            className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 ${
+              roomReady
+                ? "border-emerald-200 bg-emerald-50 text-emerald-700"
+                : "border-amber-200 bg-amber-50 text-amber-800"
+            }`}
+          >
             <span className={`h-1.5 w-1.5 rounded-full ${roomReady ? "bg-emerald-500" : "bg-amber-500"}`} />
             {secondLive ? "USB room cam live" : phoneLive ? "Phone cam live" : "Waiting for room cam"}
           </span>
         </div>
       </div>
 
-      <ol className="agreement">
-        <li>Press <strong>Start room scan</strong> and slowly show your desk surface, monitor area, walls, and floor.</li>
-        <li>Scan the QR code below with your phone (or switch to a wired second camera on this computer).</li>
-        <li>Exam entry unlocks automatically once the 10s scan and secondary camera feed are both verified.</li>
-      </ol>
+      {/* Task 1: 10s 360 Workspace Scan */}
+      <section
+        className={`rounded-xl border p-4 transition ${
+          scanDone ? "border-emerald-200 bg-emerald-50/40" : "border-slate-200 bg-white shadow-xs"
+        }`}
+      >
+        <div className="flex flex-wrap items-center justify-between gap-4">
+          <div className="flex items-start gap-3">
+            <span
+              className={`mt-0.5 grid h-7 w-7 shrink-0 place-items-center rounded-full text-xs font-bold ${
+                scanDone ? "bg-emerald-600 text-white" : "bg-[#0e2744] text-white"
+              }`}
+            >
+              {scanDone ? "✓" : "1"}
+            </span>
+            <div className="grid gap-0.5">
+              <h3 className="m-0 text-sm font-bold text-[#0e2744]">10-second 360° workspace scan</h3>
+              <p className="m-0 text-xs text-slate-600">
+                Slowly rotate your laptop camera to show your desk surface, monitor edges, walls, and floor.
+              </p>
+            </div>
+          </div>
 
-      <div className="actions">
-        <button type="button" className="primary" disabled={busy || scanDone} onClick={() => void runRoomScan()}>
-          {scanDone ? "Room scan saved ✓" : busy ? "Recording 10s room scan…" : "Start room scan"}
-        </button>
-        <button type="button" className="quiet" onClick={() => void startSecondCamera()}>
-          {secondLive ? "Second camera live" : "Use wired second camera"}
-        </button>
-      </div>
+          <button
+            type="button"
+            disabled={busy || scanDone}
+            onClick={() => void runRoomScan()}
+            className={`shrink-0 rounded-lg px-4 py-2 text-xs font-semibold transition ${
+              scanDone
+                ? "border border-emerald-300 bg-emerald-100 text-emerald-800 !opacity-100 cursor-default"
+                : busy
+                  ? "border border-blue-200 bg-blue-50 text-blue-800 !opacity-100 cursor-wait"
+                  : "bg-[#0e2744] text-white hover:bg-[#16385f] shadow-xs"
+            }`}
+          >
+            {scanDone ? "Room scan saved ✓" : busy ? `Recording (${scanSec}s / 10s)…` : "Start 10s room scan"}
+          </button>
+        </div>
 
-      {phoneLink ? (
-        <section className="rounded-xl border border-slate-200 bg-slate-50/70 p-4">
-          <div className="flex flex-col gap-4 sm:flex-row sm:items-center">
-            {qrData ? (
-              <div className="flex shrink-0 flex-col items-center gap-2">
-                <div className="rounded-xl border border-slate-200 bg-white p-2.5 shadow-sm">
-                  <svg
-                    viewBox={`-3 -3 ${qrData.size + 6} ${qrData.size + 6}`}
-                    shapeRendering="crispEdges"
-                    className="h-36 w-36 block"
-                    role="img"
-                    aria-label="QR code for phone room camera"
-                  >
-                    <rect x={-3} y={-3} width={qrData.size + 6} height={qrData.size + 6} fill="#ffffff" />
-                    <path d={qrData.path} fill="#0f172a" />
-                  </svg>
-                </div>
-                <span className={`text-[11px] font-semibold ${phoneLive ? "text-emerald-700" : "text-slate-500"}`}>
-                  {phoneLive ? "Paired & streaming" : "Scan with phone camera"}
-                </span>
-              </div>
-            ) : null}
+        {busy ? (
+          <div className="mt-3 grid gap-1.5 pl-10">
+            <div className="h-1.5 w-full overflow-hidden rounded-full bg-slate-200">
+              <div
+                className="h-full rounded-full bg-[#0e2744] transition-all duration-700"
+                style={{ width: `${Math.min(100, Math.max(10, scanSec * 10))}%` }}
+              />
+            </div>
+            <span className="text-[11px] font-medium text-slate-500">
+              Keep panning slowly until the 10-second scan completes…
+            </span>
+          </div>
+        ) : null}
+      </section>
 
-            <div className="min-w-0 flex-1 space-y-2.5">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <span className="text-sm font-semibold text-slate-900">Pair your phone as side-room camera</span>
+      {/* Task 2: Secondary Room Camera (Phone QR or Wired USB) */}
+      <section className="overflow-hidden rounded-xl border border-slate-200 bg-white shadow-xs">
+        <header className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 bg-slate-50/70 px-4 py-3">
+          <div className="flex items-center gap-3">
+            <span
+              className={`grid h-7 w-7 shrink-0 place-items-center rounded-full text-xs font-bold ${
+                roomReady ? "bg-emerald-600 text-white" : "bg-[#0e2744] text-white"
+              }`}
+            >
+              {roomReady ? "✓" : "2"}
+            </span>
+            <div>
+              <div className="flex flex-wrap items-center gap-2">
+                <h3 className="m-0 text-sm font-bold text-[#0e2744]">Secondary room camera</h3>
                 {sessionId ? (
-                  <span className="rounded-md border border-slate-200 bg-white px-2 py-0.5 font-mono text-xs font-medium text-slate-600">
+                  <span className="rounded border border-slate-200 bg-white px-1.5 py-0.5 font-mono text-[11px] font-semibold text-slate-600">
                     {sessionId}
                   </span>
                 ) : null}
               </div>
-              <p className="text-xs leading-relaxed text-slate-600">
-                Open your phone camera and scan the QR code, or copy this signed link to your phone browser and place the phone sideways showing your desk and hands.
+              <p className="m-0 text-xs text-slate-500">
+                Pair a phone camera via QR code, or switch to a wired second camera.
               </p>
-              <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
-                <input
-                  ref={linkInputRef}
-                  type="text"
-                  readOnly
-                  value={phoneLink}
-                  onFocus={(e) => e.currentTarget.select()}
-                  aria-label="Phone room camera link"
-                  className="min-w-0 flex-1 rounded-lg border border-slate-200 bg-white px-3 py-2 font-mono text-xs text-slate-700 shadow-xs"
-                />
-                <button
-                  type="button"
-                  onClick={copyPhoneLink}
-                  className={`inline-flex shrink-0 items-center justify-center rounded-lg px-3.5 py-2 text-xs font-semibold transition ${
-                    copiedLink
-                      ? "border border-emerald-200 bg-emerald-50 text-emerald-700"
-                      : "border border-slate-900 bg-slate-900 text-white hover:bg-slate-800"
-                  }`}
-                >
-                  {copiedLink ? "Copied ✓" : "Copy mobile link"}
-                </button>
-              </div>
             </div>
           </div>
-        </section>
+
+          <div className="inline-flex rounded-lg border border-slate-200 bg-slate-100 p-0.5 text-xs font-semibold">
+            <button
+              type="button"
+              onClick={() => setCamMode("phone")}
+              className={`rounded-md px-3 py-1 transition ${
+                camMode === "phone" ? "bg-white text-[#0e2744] shadow-xs" : "text-slate-600 hover:text-slate-900"
+              }`}
+            >
+              Phone QR {phoneLive ? "· Live" : ""}
+            </button>
+            <button
+              type="button"
+              onClick={() => setCamMode("wired")}
+              className={`rounded-md px-3 py-1 transition ${
+                camMode === "wired" ? "bg-white text-[#0e2744] shadow-xs" : "text-slate-600 hover:text-slate-900"
+              }`}
+            >
+              Wired USB cam {secondLive ? "· Live" : ""}
+            </button>
+          </div>
+        </header>
+
+        <div className="p-4">
+          {camMode === "phone" ? (
+            <div className="grid grid-cols-1 items-stretch gap-4 lg:grid-cols-[204px_minmax(0,1fr)]">
+              {/* QR Frame */}
+              <div className="flex flex-col items-center justify-center gap-2.5 rounded-xl border border-slate-200 bg-slate-50/70 p-3.5 text-center">
+                {qrData ? (
+                  <div className="rounded-xl border border-slate-200 bg-white p-2 shadow-xs">
+                    <svg
+                      viewBox={`-3 -3 ${qrData.size + 6} ${qrData.size + 6}`}
+                      shapeRendering="crispEdges"
+                      className="block h-36 w-36"
+                      role="img"
+                      aria-label="QR code for phone room camera"
+                    >
+                      <rect x={-3} y={-3} width={qrData.size + 6} height={qrData.size + 6} fill="#ffffff" />
+                      <path d={qrData.path} fill="#0f172a" />
+                    </svg>
+                  </div>
+                ) : (
+                  <div className="grid h-40 w-40 place-items-center rounded-xl border border-dashed border-slate-300 bg-white text-xs text-slate-500">
+                    Generating QR…
+                  </div>
+                )}
+                <span className={`text-xs font-semibold ${phoneLive ? "text-emerald-700" : "text-slate-600"}`}>
+                  {phoneLive ? "Phone paired & live ✓" : "Scan with phone camera"}
+                </span>
+              </div>
+
+              {/* Copy link bar + Live Phone Preview */}
+              <div className="flex min-w-0 flex-col gap-3">
+                {phoneLink ? (
+                  <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
+                    <input
+                      ref={linkInputRef}
+                      type="text"
+                      readOnly
+                      value={phoneLink}
+                      onFocus={(e) => e.currentTarget.select()}
+                      aria-label="Phone room camera link"
+                      className="min-w-0 flex-1 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 font-mono text-xs text-slate-700"
+                    />
+                    <button
+                      type="button"
+                      onClick={copyPhoneLink}
+                      className={`inline-flex shrink-0 items-center justify-center rounded-lg px-3.5 py-2 text-xs font-semibold transition ${
+                        copiedLink
+                          ? "border border-emerald-200 bg-emerald-50 text-emerald-700"
+                          : "bg-[#0e2744] text-white hover:bg-[#16385f]"
+                      }`}
+                    >
+                      {copiedLink ? "Copied ✓" : "Copy mobile link"}
+                    </button>
+                  </div>
+                ) : null}
+
+                <div className="relative flex aspect-video max-h-[220px] w-full flex-1 items-center justify-center overflow-hidden rounded-xl border border-slate-800 bg-[#07121f]">
+                  {phoneShot ? (
+                    <>
+                      <img src={phoneShot} alt="Phone room camera view" className="h-full w-full object-cover" />
+                      <span className="absolute top-2.5 left-2.5 inline-flex items-center gap-1.5 rounded-full bg-emerald-600/90 px-2.5 py-0.5 text-[11px] font-semibold text-white shadow-xs">
+                        <span className="h-1.5 w-1.5 rounded-full bg-white" />
+                        Live phone camera
+                      </span>
+                    </>
+                  ) : (
+                    <div className="grid max-w-xs justify-items-center gap-2 px-4 text-center">
+                      <span className="grid h-10 w-10 place-items-center rounded-full bg-slate-800 text-slate-300">
+                        <svg viewBox="0 0 24 24" className="h-5 w-5" fill="none" stroke="currentColor" strokeWidth="1.8">
+                          <rect x="7" y="2" width="10" height="20" rx="2" />
+                          <circle cx="12" cy="18" r="1" />
+                        </svg>
+                      </span>
+                      <span className="text-xs font-semibold text-slate-200">Waiting for phone camera feed</span>
+                      <span className="text-[11px] leading-relaxed text-slate-400">
+                        Scan the QR code or open the link on your phone, then place it sideways showing your desk and hands.
+                      </span>
+                    </div>
+                  )}
+                </div>
+              </div>
+            </div>
+          ) : null}
+
+          <div
+            className={
+              camMode === "wired"
+                ? "relative flex aspect-video max-h-[260px] w-full items-center justify-center overflow-hidden rounded-xl border border-slate-800 bg-[#07121f]"
+                : "hidden"
+            }
+          >
+            <video
+              ref={roomVideoRef}
+              autoPlay
+              playsInline
+              muted
+              aria-label="Second room camera"
+              className={secondLive ? "h-full w-full object-cover" : "hidden"}
+            />
+            {secondLive ? (
+              <span className="absolute top-2.5 left-2.5 inline-flex items-center gap-1.5 rounded-full bg-emerald-600/90 px-2.5 py-0.5 text-[11px] font-semibold text-white shadow-xs">
+                <span className="h-1.5 w-1.5 rounded-full bg-white" />
+                Wired camera live
+              </span>
+            ) : (
+              <div className="grid max-w-sm justify-items-center gap-3 px-4 text-center">
+                <span className="grid h-10 w-10 place-items-center rounded-full bg-slate-800 text-slate-300">
+                  <svg viewBox="0 0 24 24" className="h-5 w-5" fill="none" stroke="currentColor" strokeWidth="1.8">
+                    <path d="M23 7l-7 5 7 5V7z" />
+                    <rect x="1" y="5" width="15" height="14" rx="2" />
+                  </svg>
+                </span>
+                <div className="grid gap-1">
+                  <span className="text-xs font-semibold text-slate-200">No wired second camera enabled</span>
+                  <span className="text-[11px] text-slate-400">
+                    Connect a second USB webcam if you prefer using a desktop camera instead of a phone.
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => void startSecondCamera()}
+                  className="rounded-lg bg-white px-3.5 py-1.5 text-xs font-semibold text-[#0e2744] hover:bg-slate-100"
+                >
+                  Enable wired second camera
+                </button>
+              </div>
+            )}
+          </div>
+        </div>
+      </section>
+
+      {error ? (
+        <p className="m-0 rounded-lg border border-rose-200 bg-rose-50 px-3.5 py-2.5 text-xs font-medium text-rose-800">
+          {error}
+        </p>
       ) : null}
 
-      <div className="room-preview-grid">
-        <figure className="room-preview">
-          <figcaption>Phone room camera</figcaption>
-          {phoneShot ? (
-            <img className="room-phone-video" src={phoneShot} alt="Phone room camera view" />
-          ) : (
-            <div className="room-phone-empty">Scan the QR code or open the mobile link. Live room frames appear here once paired.</div>
-          )}
-        </figure>
-        <figure className="room-preview">
-          <figcaption>Wired second camera</figcaption>
-          <video ref={roomVideoRef} autoPlay playsInline muted className="room-phone-video" aria-label="Second room camera" />
-        </figure>
-      </div>
+      <footer className="flex flex-wrap items-center justify-between gap-3 border-t border-slate-200 pt-4">
+        <div className="flex items-center gap-3">
+          <button
+            type="button"
+            onClick={() => {
+              clearCachedRoomInit();
+              onBack();
+            }}
+            className="rounded-lg border border-slate-300 bg-white px-4 py-2 text-sm font-semibold text-slate-700 hover:bg-slate-50"
+          >
+            Back
+          </button>
+          {!readyToContinue ? (
+            <span className="text-xs text-slate-500">
+              {!scanDone && !roomReady
+                ? "Complete the 10s scan and pair a room camera to continue."
+                : !scanDone
+                  ? "Complete the 10s room scan above to continue."
+                  : "Pair a secondary room camera above to continue."}
+            </span>
+          ) : null}
+        </div>
 
-      {error ? <p className="error">{error}</p> : null}
-      <div className="actions">
         <button
           type="button"
-          className="primary"
-          disabled={!scanDone || !roomReady || !scanBlob || !sessionId || !token}
+          disabled={!readyToContinue}
           onClick={() => {
             if (!scanBlob || !sessionId || !token) return;
             handedOffRef.current = Boolean(roomStreamRef.current);
@@ -344,20 +544,15 @@ export function RoomStep({ faceStream, onBack, onReady }: RoomStepProps) {
               roomStream: roomStreamRef.current,
             });
           }}
+          className={`rounded-lg px-5 py-2.5 text-sm font-semibold transition ${
+            readyToContinue
+              ? "bg-[#0e2744] text-white hover:bg-[#16385f] shadow-xs"
+              : "border border-slate-300 bg-slate-200 text-slate-600 !opacity-100 cursor-not-allowed"
+          }`}
         >
-          Continue to exam
+          Continue to exam →
         </button>
-        <button
-          type="button"
-          className="quiet"
-          onClick={() => {
-            clearCachedRoomInit();
-            onBack();
-          }}
-        >
-          Back
-        </button>
-      </div>
+      </footer>
     </div>
   );
 }
