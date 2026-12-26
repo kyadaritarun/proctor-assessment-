@@ -16,6 +16,34 @@ interface RoomStepProps {
   onReady: (ready: RoomReady) => void;
 }
 
+interface RoomInit {
+  id: string;
+  token: string;
+}
+
+let inFlightRoomInit: Promise<RoomInit> | null = null;
+let cachedRoomInit: RoomInit | null = null;
+
+function clearCachedRoomInit(): void {
+  inFlightRoomInit = null;
+  cachedRoomInit = null;
+}
+
+function acquireRoomSession(): Promise<RoomInit> {
+  if (cachedRoomInit) return Promise.resolve(cachedRoomInit);
+  if (!inFlightRoomInit) {
+    inFlightRoomInit = createRoomSession()
+      .then((session) => {
+        cachedRoomInit = session;
+        return session;
+      })
+      .finally(() => {
+        inFlightRoomInit = null;
+      });
+  }
+  return inFlightRoomInit;
+}
+
 export function RoomStep({ faceStream, onBack, onReady }: RoomStepProps) {
   const roomVideoRef = useRef<HTMLVideoElement | null>(null);
   const roomStreamRef = useRef<MediaStream | null>(null);
@@ -27,43 +55,69 @@ export function RoomStep({ faceStream, onBack, onReady }: RoomStepProps) {
   const handedOffRef = useRef(false);
   const [scanDone, setScanDone] = useState(false);
   const [scanBlob, setScanBlob] = useState<Blob | null>(null);
+  const [copiedLink, setCopiedLink] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
 
   useEffect(() => {
-    void createRoomSession()
+    let cancelled = false;
+    void acquireRoomSession()
       .then((session) => {
+        if (cancelled) return;
         setSessionId(session.id);
         setToken(session.token);
       })
-      .catch(() => setError("The session server could not open the room camera link."));
+      .catch(() => {
+        clearCachedRoomInit();
+        if (!cancelled) setError("The session server could not open the room camera link.");
+      });
+    return () => {
+      cancelled = true;
+    };
   }, []);
 
   useEffect(() => {
-    if (!sessionId || !token) return;
+    if (!sessionId || !token || secondLive) return;
+    let stopped = false;
     const pull = () => {
+      if (stopped || document.hidden) return;
       void getRoomSession(sessionId, token)
         .then((session) => {
+          if (stopped) return;
           setPhoneLive(session.live);
           setPhoneShot(session.shot ?? "");
         })
         .catch(() => {
+          if (stopped) return;
           setPhoneLive(false);
           setPhoneShot("");
         });
     };
+    const onVis = () => {
+      if (!document.hidden) pull();
+    };
     pull();
-    const id = window.setInterval(pull, 2000);
-    return () => window.clearInterval(id);
-  }, [sessionId, token]);
+    const id = window.setInterval(pull, 3000);
+    document.addEventListener("visibilitychange", onVis);
+    return () => {
+      stopped = true;
+      window.clearInterval(id);
+      document.removeEventListener("visibilitychange", onVis);
+    };
+  }, [sessionId, token, secondLive]);
 
   useEffect(() => {
     if (!secondLive || !sessionId || !token) return;
-    const id = window.setInterval(() => {
+    const push = () => {
       const shot = snapVideo(roomVideoRef.current);
       if (shot) void postRoomFrame(sessionId, token, shot).catch(() => undefined);
-    }, 2000);
-    return () => window.clearInterval(id);
+    };
+    const first = window.setTimeout(push, 400);
+    const id = window.setInterval(push, 3500);
+    return () => {
+      window.clearTimeout(first);
+      window.clearInterval(id);
+    };
   }, [secondLive, sessionId, token]);
 
   useEffect(() => {
@@ -142,7 +196,21 @@ export function RoomStep({ faceStream, onBack, onReady }: RoomStepProps) {
       {phoneLink ? (
         <label className="field">
           <span>Phone room-camera link</span>
-          <input type="text" readOnly value={phoneLink} aria-label="Phone room camera link" />
+          <div className="flex flex-wrap items-center gap-2">
+            <input type="text" readOnly value={phoneLink} aria-label="Phone room camera link" className="min-w-0 flex-1" />
+            <button
+              type="button"
+              className="quiet"
+              onClick={() => {
+                void navigator.clipboard?.writeText(phoneLink).then(() => {
+                  setCopiedLink(true);
+                  window.setTimeout(() => setCopiedLink(false), 2000);
+                }).catch(() => undefined);
+              }}
+            >
+              {copiedLink ? "Copied" : "Copy link"}
+            </button>
+          </div>
         </label>
       ) : null}
       <div className="room-preview-grid">
@@ -171,6 +239,7 @@ export function RoomStep({ faceStream, onBack, onReady }: RoomStepProps) {
           onClick={() => {
             if (!scanBlob || !sessionId || !token) return;
             handedOffRef.current = Boolean(roomStreamRef.current);
+            clearCachedRoomInit();
             onReady({
               roomSessionId: sessionId,
               roomToken: token,
@@ -182,7 +251,16 @@ export function RoomStep({ faceStream, onBack, onReady }: RoomStepProps) {
         >
           Continue to exam
         </button>
-        <button type="button" className="quiet" onClick={onBack}>Back</button>
+        <button
+          type="button"
+          className="quiet"
+          onClick={() => {
+            clearCachedRoomInit();
+            onBack();
+          }}
+        >
+          Back
+        </button>
       </div>
     </div>
   );

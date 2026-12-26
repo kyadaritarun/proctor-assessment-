@@ -15,6 +15,7 @@ import random
 import re
 import secrets
 import sqlite3
+import sys
 import time
 import uuid
 from collections import OrderedDict, defaultdict
@@ -242,6 +243,8 @@ async def lifespan(_app: FastAPI):
     except Exception:
         pass
     init_db()
+    if env_bool("PROCTOR_OCR_WARMUP", True) and not FORCE_SQLITE and "unittest" not in sys.modules:
+        Thread(target=id_proof.warmup_ocr_engine, daemon=True).start()
     yield
     _close_pg_pool()
 
@@ -3505,11 +3508,8 @@ def create_id_check(body: IdCheckIn, request: Request) -> dict[str, object]:
     )
     if not body.idShot or len(body.idShot) > MAX_SHOT_BYTES * 2:
         raise HTTPException(status_code=400, detail="Upload a clear photo of the PAN or Aadhaar card")
-    overrides: dict[str, str] = {}
-    with open_db() as conn:
-        overrides = load_ai_overrides(conn)
     try:
-        analysis = id_proof.analyze_id_proof(body.idShot, overrides)
+        analysis = id_proof.analyze_id_proof(body.idShot)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     status = "approved" if analysis.get("ok") else "rejected"

@@ -20,7 +20,7 @@ export const UI = {
   textarea:
     "w-full min-w-0 min-h-24 rounded-lg border border-slate-300 bg-white p-3 text-sm leading-relaxed text-slate-900 placeholder:text-slate-400 transition focus:border-blue-600 focus:outline-none focus:ring-3 focus:ring-blue-600/15",
   file:
-    "w-full cursor-pointer rounded-lg border border-dashed border-slate-300 bg-slate-50 px-2.5 py-2 text-xs text-slate-600 file:mr-3 file:cursor-pointer file:rounded-md file:border file:border-slate-300 file:bg-white file:px-3 file:py-1.5 file:text-xs file:font-semibold file:text-slate-900 hover:file:bg-slate-100",
+    "w-full cursor-pointer rounded-lg border border-dashed border-slate-300 bg-slate-50 px-2.5 py-2 text-xs text-slate-600 file:mr-3 file:cursor-pointer file:rounded-md file:border file:border-[#0e2744] file:bg-[#0e2744] file:px-3 file:py-1.5 file:text-xs file:font-semibold file:text-white hover:file:bg-[#173b66]",
   label: "text-[11px] font-bold uppercase tracking-wider text-slate-600 leading-tight",
   field: "grid min-w-0 gap-1.5 content-start",
   card: "min-w-0 overflow-hidden rounded-xl border border-slate-200 bg-white shadow-xs",

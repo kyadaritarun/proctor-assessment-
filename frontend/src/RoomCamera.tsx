@@ -27,10 +27,12 @@ export function RoomCamera() {
           void videoRef.current.play().catch(() => undefined);
         }
         setLive(true);
-        timer = window.setInterval(() => {
+        const pushFrame = () => {
           const shot = snapVideo(videoRef.current);
           if (shot && sessionId && token) void postRoomFrame(sessionId, token, shot).catch(() => undefined);
-        }, 2000);
+        };
+        window.setTimeout(pushFrame, 400);
+        timer = window.setInterval(pushFrame, 3500);
       })
       .catch(() => setError("Allow the camera on this phone, then keep this page open."));
     return () => {

@@ -2469,6 +2469,40 @@ class SecurityHardeningTests(unittest.TestCase):
                 backend_app.DB_PATH = old_db
                 backend_app.FORCE_SQLITE = old_force
 
+    def test_id_proof_fast_ocr_skips_rotations_when_text_is_clear(self) -> None:
+        from PIL import Image
+
+        calls: list[tuple[int, int]] = []
+        old_ocr_once = backend_app.id_proof._ocr_once
+        try:
+            def fake_ocr_pan(img: Image.Image) -> str:
+                calls.append(img.size)
+                return "INCOME TAX DEPARTMENT ABCDE1234F"
+
+            backend_app.id_proof._ocr_once = fake_ocr_pan
+            res = backend_app.id_proof.classify_with_ocr(Image.new("RGB", (900, 600), "white"))
+            self.assertIsNotNone(res)
+            assert res is not None
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["documentType"], "pan")
+            # Approved on the very first upright pass without running 4 extra variants
+            self.assertEqual(len(calls), 1)
+
+            calls.clear()
+            def fake_ocr_non_id(img: Image.Image) -> str:
+                calls.append(img.size)
+                return "This is clearly an upright software agreement with plenty of readable words."
+
+            backend_app.id_proof._ocr_once = fake_ocr_non_id
+            res2 = backend_app.id_proof.classify_with_ocr(Image.new("RGB", (900, 600), "white"))
+            self.assertIsNotNone(res2)
+            assert res2 is not None
+            self.assertFalse(res2["ok"])
+            # Stops after upright + autocontrast instead of spinning 3 extra rotations
+            self.assertEqual(len(calls), 2)
+        finally:
+            backend_app.id_proof._ocr_once = old_ocr_once
+
 
 if __name__ == "__main__":
     unittest.main()

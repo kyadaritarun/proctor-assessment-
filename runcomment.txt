@@ -7,6 +7,7 @@ uvicorn app:app --host 127.0.0.1 --port 8000
 npm run dev
 
 # make .exe
+cd frontend
 npx electron-builder --win
 
 # run this on ups 

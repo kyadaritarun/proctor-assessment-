@@ -6,14 +6,17 @@ import base64
 import io
 import json
 import re
+from threading import Lock
 from typing import Any
 
 import httpx
+import numpy as np
 from PIL import Image, ImageFilter, ImageOps, ImageStat
 
 import ai_agent
 
 _OCR_ENGINE = None
+_OCR_INIT_LOCK = Lock()
 
 PAN_RE = re.compile(r"\b[A-Z]{5}[0-9]{4}[A-Z]\b")
 PAN_HINTS = (
@@ -80,6 +83,7 @@ def decode_shot(shot: str) -> tuple[bytes, str]:
 def inspect_image(data: bytes) -> Image.Image:
     try:
         image = Image.open(io.BytesIO(data))
+        image = ImageOps.exif_transpose(image)
         image.load()
     except Exception as exc:  # noqa: BLE001
         raise ValueError("Upload a clear photo of the PAN or Aadhaar card.") from exc
@@ -264,16 +268,45 @@ def _classify_with_openai(base_url: str, api_key: str, model: str, image_b64: st
 
 def _ocr_engine():
     global _OCR_ENGINE
-    if _OCR_ENGINE is None:
-        from rapidocr_onnxruntime import RapidOCR
+    with _OCR_INIT_LOCK:
+        if _OCR_ENGINE is None:
+            from rapidocr_onnxruntime import RapidOCR
 
-        _OCR_ENGINE = RapidOCR()
+            _OCR_ENGINE = RapidOCR()
     return _OCR_ENGINE
+
+
+def warmup_ocr_engine() -> None:
+    """Pre-loads ONNX models and warms memory buffers so first candidate upload has zero cold-start lag."""
+    try:
+        eng = _ocr_engine()
+        blank = np.full((64, 128, 3), 255, dtype=np.uint8)
+        eng(blank, use_cls=False)
+    except Exception:
+        pass
+
+
+def _resize_for_ocr(image: Image.Image, target_max: int = 900, min_upscale: int = 640) -> Image.Image:
+    longest = max(image.size)
+    if longest > target_max:
+        scale = target_max / longest
+        return image.resize(
+            (max(1, int(image.width * scale)), max(1, int(image.height * scale))),
+            Image.Resampling.BILINEAR,
+        )
+    if longest < min_upscale:
+        scale = 880 / max(1, longest)
+        return image.resize(
+            (max(1, int(image.width * scale)), max(1, int(image.height * scale))),
+            Image.Resampling.LANCZOS,
+        )
+    return image
 
 
 def _ocr_once(image: Image.Image) -> str:
     try:
-        result, _ = _ocr_engine()(image)
+        arr = np.asarray(image)
+        result, _ = _ocr_engine()(arr, use_cls=False)
     except Exception:
         return ""
     lines: list[str] = []
@@ -284,31 +317,26 @@ def _ocr_once(image: Image.Image) -> str:
     return "\n".join(lines)
 
 
-def _ocr_variants(image: Image.Image) -> list[Image.Image]:
-    variants = [image]
-    longest = max(image.size)
-    if longest < 1100:
-        scale = 1100 / longest
-        variants.append(
-            image.resize(
-                (max(1, int(image.width * scale)), max(1, int(image.height * scale))),
-                Image.Resampling.LANCZOS,
-            )
-        )
-    variants.append(ImageOps.autocontrast(image))
-    for angle in (90, 180, 270):
-        variants.append(image.rotate(angle, expand=True))
-    return variants
+def _ocr_variants(image: Image.Image):  # type: ignore[no-untyped-def]
+    primary = _resize_for_ocr(image, target_max=900)
+    yield primary
+    yield ImageOps.autocontrast(primary)
+    rotated_base = _resize_for_ocr(image, target_max=800, min_upscale=0)
+    for angle in (90, 270, 180):
+        yield rotated_base.rotate(angle, expand=True)
 
 
 def read_card_text(image: Image.Image) -> str:
     best = ""
-    for variant in _ocr_variants(image):
+    for idx, variant in enumerate(_ocr_variants(image)):
         text = _ocr_once(variant)
         if len(text) > len(best):
             best = text
         if text.strip() and classify_ocr_text(text).get("ok"):
             return text
+        # If upright and contrast-enhanced passes already read clear non-ID text, skip 3 slow rotations.
+        if idx == 1 and len(_compact_ocr(best)) >= 35:
+            break
     return best
 
 

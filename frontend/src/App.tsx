@@ -49,6 +49,7 @@ import { IdCheckStep } from "./IdCheckStep";
 import { RoomCamera } from "./RoomCamera";
 import { RoomStep, type RoomReady } from "./RoomStep";
 import { ENTIRE_SCREEN_MESSAGE, openScreen, recordStream, snapVideo } from "./sessionMedia";
+import { pillClass, UI } from "./ui";
 
 type Phase = "start" | "idcheck" | "check" | "rules" | "verify" | "room" | "exam" | "done";
 type IdentityState = "verified" | "mismatch" | "unverified";
@@ -299,7 +300,7 @@ function CandidateRoom() {
 
   useEffect(() => {
     void refreshHealth();
-  }, [phase, refreshHealth]);
+  }, [refreshHealth]);
 
   useEffect(() => {
     const saved = sessionStorage.getItem(ATTEMPT_KEY);
@@ -1122,6 +1123,7 @@ function CandidateRoom() {
     setRefFace(null);
     setLiveFace(null);
     setPhase("start");
+    void refreshHealth();
     if (desktop) void desktop.setExamLock(false).catch(() => undefined);
     else void leaveBrowserExamLock();
     screenStreamRef.current?.getTracks().forEach((track) => track.stop());
@@ -1543,9 +1545,6 @@ function CandidateRoom() {
                         value={selectedSkill}
                         maxLength={60}
                         disabled={Boolean(aiJob)}
-                        onFocus={() => {
-                          if (serverOk) void refreshHealth();
-                        }}
                         onChange={(event) => {
                           setSelectedSkill(event.target.value);
                           setInviteError("");
@@ -1713,113 +1712,187 @@ function CandidateRoom() {
           ) : null}
 
           {phase === "check" ? (
-            <div className="two">
-              <Camera attach={attach} warning={checkWarning} />
-              <div>
-                {metrics.error ? <p className="error">{metrics.error}</p> : null}
-                <ul className="check-list">
-                  <Check label="Camera" value={metrics.camera ? "Pass" : "Waiting"} ok={metrics.camera} />
-                  <Check label="Microphone" value={metrics.microphone ? "Pass" : "Waiting"} ok={metrics.microphone} />
-                  <Check label="Face check" value={metrics.ready ? "Pass" : metrics.error ? "Fail" : "Loading"} ok={metrics.ready} />
-                  <li className="check-row">
-                    <span>Voice</span>
-                    <span className="meter" aria-hidden="true"><span style={{ width: `${Math.round(metrics.voiceLevel * 100)}%` }} /></span>
-                    <span className="visually-hidden">Voice level {Math.round(metrics.voiceLevel * 100)} percent</span>
-                  </li>
-                  <Check label="Face in frame" value={metrics.faceCount > 0 ? "Seen" : "Not yet"} ok={metrics.faceCount > 0} />
-                  <Check label="Lighting" value={metrics.lightingIssue ? "Adjust" : "Good"} ok={!metrics.lightingIssue} />
-                  <Check label="Camera source" value={metrics.virtualCamera ? "Virtual" : "Physical"} ok={!metrics.virtualCamera} />
-                  {!desktop && profile.id !== "practice" ? (
-                    <Check
-                      label="Displays"
-                      value={browserDisplays <= 1 ? "Single" : `${browserDisplays} active`}
-                      ok={browserDisplays <= 1}
-                    />
-                  ) : null}
-                  {desktopEnv ? (
-                    <>
-                      <Check
-                        label="Background apps"
-                        value={desktopEnv.prohibitedApps.length === 0 ? "Clear" : `${desktopEnv.prohibitedApps.length} open`}
-                        ok={desktopEnv.prohibitedApps.length === 0}
-                      />
-                      <Check
-                        label="Displays"
-                        value={desktopEnv.displayCount <= 1 ? "Single" : `${desktopEnv.displayCount} active`}
-                        ok={desktopEnv.displayCount <= 1}
-                      />
-                      <Check
-                        label="Environment"
-                        value={desktopEnv.isVirtualMachine ? "VM / RDP" : "Physical PC"}
-                        ok={!desktopEnv.isVirtualMachine}
-                      />
-                    </>
-                  ) : null}
-                  <Check
-                    label="Head position"
-                    value={metrics.faceCount === 0 ? "Waiting" : metrics.faceCount > 1 ? "One face" : headCentered ? "Centered" : "Turned"}
-                    ok={headCentered}
-                  />
-                </ul>
-                {metrics.lightingIssue ? <p className="verify-msg fail">{metrics.lightingIssue}</p> : null}
-                {desktopEnv?.isVirtualMachine ? (
-                  <p className="error">{desktopEnv.vmReason ?? "Virtual machine or remote desktop environment detected."}</p>
-                ) : null}
-                {desktopEnv && desktopEnv.prohibitedApps.length > 0 ? (
-                  <div className="desktop-guard">
-                    <p>
-                      Other running apps detected:{" "}
-                      <strong>{desktopEnv.prohibitedApps.map((appItem) => appItem.label).join(", ")}</strong>
+            <div className="grid gap-5">
+              <div className="flex flex-wrap items-start justify-between gap-3">
+                <div className="grid gap-1">
+                  <span className="text-[11px] font-bold uppercase tracking-wider text-blue-700">
+                    Pre-exam readiness · Step 2
+                  </span>
+                  <h2 className="m-0 text-xl font-bold tracking-tight text-[#0e2744]">Equipment &amp; environment check</h2>
+                  <p className="m-0 text-sm text-slate-600">
+                    Confirm your camera, microphone, lighting, and face alignment before accepting the exam rules.
+                  </p>
+                </div>
+                <span
+                  className={pillClass(
+                    metrics.ready && metrics.camera && metrics.microphone && metrics.faceCount === 1 && headCentered && !metrics.lightingIssue
+                      ? "live"
+                      : "warn",
+                  )}
+                >
+                  {metrics.ready && metrics.camera && metrics.microphone && metrics.faceCount === 1 && headCentered && !metrics.lightingIssue
+                    ? "Ready to continue"
+                    : checkWarning || (metrics.faceCount === 0 ? "Position face in oval" : "Checking devices")}
+                </span>
+              </div>
+
+              <div className="grid grid-cols-1 items-start gap-5 md:grid-cols-[1.05fr_0.95fr]">
+                <div className="grid gap-3">
+                  <Camera attach={attach} warning={checkWarning} />
+                  {metrics.lightingIssue ? (
+                    <p className="rounded-lg border border-amber-200 bg-amber-50 px-3.5 py-2.5 text-xs font-semibold text-amber-900">
+                      {metrics.lightingIssue}
                     </p>
-                    <div className="actions">
-                      <button
-                        type="button"
-                        className="danger"
-                        disabled={closingApps}
-                        onClick={() => {
-                          setClosingApps(true);
-                          void desktop
-                            ?.closeAllBackgroundApps()
-                            .then((res) => setDesktopEnv({ ...desktopEnv, prohibitedApps: res.remaining }))
-                            .finally(() => setClosingApps(false));
-                        }}
-                      >
-                        {closingApps ? "Closing all apps..." : "Close all background apps"}
-                      </button>
-                      <button type="button" className="quiet" onClick={() => void refreshDesktopEnv()}>
-                        Re-scan
-                      </button>
+                  ) : null}
+                </div>
+
+                <div className="grid gap-4">
+                  <div className="overflow-hidden rounded-xl border border-slate-200 bg-white shadow-2xs">
+                    <div className="flex items-center justify-between border-b border-slate-200/80 bg-slate-50 px-4 py-2.5">
+                      <span className={UI.label}>Device &amp; proctoring checks</span>
+                      <span className="text-xs font-medium text-slate-500">Live telemetry</span>
+                    </div>
+
+                    <div className="p-4">
+                      {metrics.error ? <p className={`mb-3 ${UI.errorBox}`}>{metrics.error}</p> : null}
+                      <ul className="m-0 list-none divide-y divide-slate-100 p-0">
+                        <Check label="Camera" value={metrics.camera ? "Pass" : "Waiting"} ok={metrics.camera} />
+                        <Check label="Microphone" value={metrics.microphone ? "Pass" : "Waiting"} ok={metrics.microphone} />
+                        <Check label="Face check" value={metrics.ready ? "Pass" : metrics.error ? "Fail" : "Loading"} ok={metrics.ready} />
+                        <li className="flex items-center justify-between gap-3 py-2.5">
+                          <span className="text-xs font-semibold uppercase tracking-wider text-slate-600">Voice</span>
+                          <div className="flex items-center gap-2">
+                            <span
+                              className="h-2 w-24 overflow-hidden rounded-full bg-slate-200"
+                              aria-hidden="true"
+                            >
+                              <span
+                                className="block h-full rounded-full bg-[#0e2744] transition-all"
+                                style={{ width: `${Math.round(metrics.voiceLevel * 100)}%` }}
+                              />
+                            </span>
+                            <span className="w-8 text-right text-xs font-semibold text-slate-500 tabular-nums">
+                              {Math.round(metrics.voiceLevel * 100)}%
+                            </span>
+                          </div>
+                          <span className="visually-hidden">Voice level {Math.round(metrics.voiceLevel * 100)} percent</span>
+                        </li>
+                        <Check label="Face in frame" value={metrics.faceCount > 0 ? "Seen" : "Not yet"} ok={metrics.faceCount > 0} />
+                        <Check label="Lighting" value={metrics.lightingIssue ? "Adjust" : "Good"} ok={!metrics.lightingIssue} />
+                        <Check label="Camera source" value={metrics.virtualCamera ? "Virtual" : "Physical"} ok={!metrics.virtualCamera} />
+                        {!desktop && profile.id !== "practice" ? (
+                          <Check
+                            label="Displays"
+                            value={browserDisplays <= 1 ? "Single" : `${browserDisplays} active`}
+                            ok={browserDisplays <= 1}
+                          />
+                        ) : null}
+                        {desktopEnv ? (
+                          <>
+                            <Check
+                              label="Background apps"
+                              value={desktopEnv.prohibitedApps.length === 0 ? "Clear" : `${desktopEnv.prohibitedApps.length} open`}
+                              ok={desktopEnv.prohibitedApps.length === 0}
+                            />
+                            <Check
+                              label="Displays"
+                              value={desktopEnv.displayCount <= 1 ? "Single" : `${desktopEnv.displayCount} active`}
+                              ok={desktopEnv.displayCount <= 1}
+                            />
+                            <Check
+                              label="Environment"
+                              value={desktopEnv.isVirtualMachine ? "VM / RDP" : "Physical PC"}
+                              ok={!desktopEnv.isVirtualMachine}
+                            />
+                          </>
+                        ) : null}
+                        <Check
+                          label="Head position"
+                          value={metrics.faceCount === 0 ? "Waiting" : metrics.faceCount > 1 ? "One face" : headCentered ? "Centered" : "Turned"}
+                          ok={headCentered}
+                        />
+                      </ul>
                     </div>
                   </div>
-                ) : null}
-                <div className="actions">
-                  <button
-                    type="button"
-                    className="primary"
-                    disabled={
-                      !metrics.ready ||
-                      !metrics.camera ||
-                      !metrics.microphone ||
-                      metrics.faceCount < 1 ||
-                      Boolean(
-                        desktopEnv?.isPackaged &&
-                          (desktopEnv.prohibitedApps.length > 0 || desktopEnv.displayCount > 1 || desktopEnv.isVirtualMachine),
-                      ) ||
-                      (!desktop && profile.id !== "practice" && browserDisplays > 1)
-                    }
-                    onClick={() => setPhase("rules")}
-                  >
-                    Continue
-                  </button>
-                  <button type="button" className="quiet" onClick={() => { reset(); void refreshDesktopEnv(); }}>Retry</button>
+
+                  {desktopEnv?.isVirtualMachine ? (
+                    <p className={UI.errorBox}>{desktopEnv.vmReason ?? "Virtual machine or remote desktop environment detected."}</p>
+                  ) : null}
+                  {desktopEnv && desktopEnv.prohibitedApps.length > 0 ? (
+                    <div className="grid gap-2.5 rounded-xl border border-red-200 bg-red-50/70 p-3.5 text-sm text-red-900">
+                      <p className="m-0">
+                        Other running apps detected:{" "}
+                        <strong>{desktopEnv.prohibitedApps.map((appItem) => appItem.label).join(", ")}</strong>
+                      </p>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <button
+                          type="button"
+                          className={UI.btnDanger}
+                          disabled={closingApps}
+                          onClick={() => {
+                            setClosingApps(true);
+                            void desktop
+                              ?.closeAllBackgroundApps()
+                              .then((res) => setDesktopEnv({ ...desktopEnv, prohibitedApps: res.remaining }))
+                              .finally(() => setClosingApps(false));
+                          }}
+                        >
+                          {closingApps ? "Closing all apps..." : "Close all background apps"}
+                        </button>
+                        <button type="button" className={UI.btnSecondary} onClick={() => void refreshDesktopEnv()}>
+                          Re-scan
+                        </button>
+                      </div>
+                    </div>
+                  ) : null}
+
+                  <div className="flex flex-wrap items-center gap-2.5 pt-1">
+                    <button
+                      type="button"
+                      className={UI.btnPrimary}
+                      disabled={
+                        !metrics.ready ||
+                        !metrics.camera ||
+                        !metrics.microphone ||
+                        metrics.faceCount < 1 ||
+                        Boolean(
+                          desktopEnv?.isPackaged &&
+                            (desktopEnv.prohibitedApps.length > 0 || desktopEnv.displayCount > 1 || desktopEnv.isVirtualMachine),
+                        ) ||
+                        (!desktop && profile.id !== "practice" && browserDisplays > 1)
+                      }
+                      onClick={() => setPhase("rules")}
+                    >
+                      Continue
+                    </button>
+                    <button
+                      type="button"
+                      className={UI.btnSecondary}
+                      onClick={() => {
+                        reset();
+                        void refreshDesktopEnv();
+                      }}
+                    >
+                      Retry check
+                    </button>
+                  </div>
                 </div>
               </div>
             </div>
           ) : null}
 
           {phase === "rules" ? (
-            <>
-              <ol className="agreement">
+            <div className="grid gap-4">
+              <div className="grid gap-1">
+                <span className="text-[11px] font-bold uppercase tracking-wider text-blue-700">
+                  Exam agreement · Step 3
+                </span>
+                <h2 className="m-0 text-xl font-bold tracking-tight text-[#0e2744]">Monitoring rules &amp; consent</h2>
+                <p className="m-0 text-sm text-slate-600">
+                  Read the integrity guidelines below before verifying your identity photo.
+                </p>
+              </div>
+              <ol className="m-0 max-h-64 list-decimal space-y-2 overflow-y-auto rounded-xl border border-slate-200 bg-slate-50/70 py-4 pl-9 pr-5 text-sm leading-relaxed text-slate-700">
                 <li>The camera stays on, and the microphone listens for sound. It does not write down the words.</li>
                 <li>A still image is saved when identity verifies or a flag is raised, encrypted at rest, and deleted after {snapshotDays} days.</li>
                 <li>Leaving this window, closing the camera, phones/books in frame, copy, paste, shortcuts, and extra screens are written into your log.</li>
@@ -1829,17 +1902,29 @@ function CandidateRoom() {
                 <li>A real sitting records the entire screen, keeps the laptop camera on the face, and needs a room scan plus a phone room camera. The exam page shows both camera views.</li>
                 <li>Flags are evidence. A person reviews them. Flags do not log you out and do not close the exam by themselves. A proctor can pause or end the sitting.</li>
               </ol>
-              <label className="consent">
-                <input type="checkbox" checked={consent} onChange={(event) => setConsent(event.target.checked)} />
+              <label className="flex cursor-pointer items-start gap-3 rounded-xl border border-slate-200 bg-white px-4 py-3 text-sm font-medium text-slate-800 shadow-2xs transition hover:border-slate-300">
+                <input
+                  type="checkbox"
+                  className="mt-0.5 h-4 w-4 rounded border-slate-300 text-[#0e2744]"
+                  checked={consent}
+                  onChange={(event) => setConsent(event.target.checked)}
+                />
                 <span>I understand what is captured, and I agree to be monitored for this exam.</span>
               </label>
-              <div className="actions">
-                <button type="button" className="primary" disabled={!consent || serverOk !== true || (questionCount === 0 && !selectedSkill.trim() && !inviteInfo?.skill)} onClick={() => setPhase("verify")}>
+              <div className="flex flex-wrap items-center gap-2.5 pt-1">
+                <button
+                  type="button"
+                  className={UI.btnPrimary}
+                  disabled={!consent || serverOk !== true || (questionCount === 0 && !selectedSkill.trim() && !inviteInfo?.skill)}
+                  onClick={() => setPhase("verify")}
+                >
                   Continue to photo check
                 </button>
-                <button type="button" className="quiet" onClick={() => setPhase("check")}>Back</button>
+                <button type="button" className={UI.btnSecondary} onClick={() => setPhase("check")}>
+                  Back
+                </button>
               </div>
-            </>
+            </div>
           ) : null}
 
           {phase === "room" ? (
@@ -1951,9 +2036,9 @@ function CandidateRoom() {
 
 function Check({ label, value, ok }: { label: string; value: string; ok: boolean }) {
   return (
-    <li className="check-row">
-      <span>{label}</span>
-      <strong className={ok ? "pass" : "wait"}>{value}</strong>
+    <li className="flex items-center justify-between gap-3 py-2.5">
+      <span className="text-xs font-semibold uppercase tracking-wider text-slate-600">{label}</span>
+      <span className={pillClass(ok ? "live" : "warn")}>{value}</span>
     </li>
   );
 }
@@ -1976,8 +2061,51 @@ function Camera({
   const guide = "Place your face inside the oval so the exam can see you.";
   const statusText = cameraOff ? "Off" : warning ?? "Live";
   const statusClass = cameraOff ? "rec off" : warning ? "rec warn" : "rec";
+
+  if (!dock) {
+    return (
+      <div className="overflow-hidden rounded-xl border border-slate-200 bg-white shadow-2xs">
+        <div className="relative aspect-[4/3] w-full overflow-hidden bg-slate-950">
+          <video
+            ref={attach}
+            autoPlay
+            playsInline
+            muted
+            disablePictureInPicture
+            aria-label={guide}
+            className="h-full w-full scale-x-[-1] object-cover"
+          />
+          <div
+            aria-hidden="true"
+            className={`pointer-events-none absolute top-1/2 left-1/2 h-[72%] w-[38%] -translate-x-1/2 -translate-y-1/2 rounded-full border-2 transition ${
+              warning ? "border-amber-400 shadow-[0_0_0_2px_rgba(251,191,36,0.28)]" : "border-white/85"
+            }`}
+          />
+          <div className="pointer-events-none absolute inset-x-3 top-3 flex items-center justify-between gap-2">
+            <span
+              className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-xs font-bold shadow-xs backdrop-blur-xs ${
+                warning
+                  ? "bg-amber-950/80 text-amber-200 ring-1 ring-amber-400/40"
+                  : "bg-slate-950/70 text-emerald-200 ring-1 ring-white/15"
+              }`}
+            >
+              <span className={`h-1.5 w-1.5 rounded-full ${warning ? "bg-amber-400" : "bg-emerald-400"}`} />
+              {warning ?? "Camera live"}
+            </span>
+            <span className="rounded-full bg-slate-950/65 px-2.5 py-1 text-[11px] font-semibold text-slate-200 ring-1 ring-white/10">
+              Monitoring
+            </span>
+          </div>
+        </div>
+        <div className="flex items-center justify-between gap-2 border-t border-slate-200/80 bg-slate-50 px-4 py-2.5 text-xs text-slate-600">
+          <span>{guide}</span>
+        </div>
+      </div>
+    );
+  }
+
   return (
-    <div className={dock ? "cam cam-dock" : "cam cam-booth"}>
+    <div className="cam cam-dock">
       <video ref={attach} autoPlay playsInline muted disablePictureInPicture aria-label={guide} />
       <div className={warning ? "cam-guide warn" : "cam-guide"} aria-hidden="true" />
       {cameraOff || microphoneOff ? (
@@ -1987,7 +2115,7 @@ function Camera({
         <span className={statusClass}>{statusText}</span>
         {warning && !cameraOff ? null : <span>Monitoring</span>}
       </p>
-      <p className={dock ? "visually-hidden" : "guide-note"}>{guide}</p>
+      <p className="visually-hidden">{guide}</p>
     </div>
   );
 }
