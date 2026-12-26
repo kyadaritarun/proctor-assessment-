@@ -12,3 +12,6 @@ npx electron-builder --win
 
 # run this on ups 
 uvicorn app:app --host 127.0.0.1 --port 8009 --workers 4
+
+# Headless OCR (rapidocr + opencv-python-headless) works in any folder or fresh Linux VPS with:
+pip install -r requirements.txt

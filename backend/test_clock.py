@@ -2503,6 +2503,53 @@ class SecurityHardeningTests(unittest.TestCase):
         finally:
             backend_app.id_proof._ocr_once = old_ocr_once
 
+    def test_id_proof_reports_ocr_unavailable_instead_of_false_card_rejection(self) -> None:
+        import base64
+        import io
+        from PIL import Image, ImageDraw
+
+        buf = io.BytesIO()
+        img = Image.new("RGB", (400, 260), "white")
+        draw = ImageDraw.Draw(img)
+        for y in range(20, 240, 25):
+            draw.line((20, y, 380, y), fill="black", width=3)
+        img.save(buf, format="PNG")
+        shot = "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
+
+        old_engine = backend_app.id_proof._OCR_ENGINE
+        old_err = backend_app.id_proof._OCR_INIT_ERROR
+        old_ocr_once = backend_app.id_proof._ocr_once
+        old_vision = backend_app.id_proof._vision_providers
+        try:
+            backend_app.id_proof._OCR_ENGINE = None
+            backend_app.id_proof._OCR_INIT_ERROR = "ImportError: libGL.so.1 missing"
+            backend_app.id_proof._ocr_once = lambda _im: ""
+            backend_app.id_proof._vision_providers = lambda _ov=None: []
+            with self.assertRaises(ValueError) as ctx:
+                backend_app.id_proof.analyze_id_proof(shot)
+            self.assertIn("unavailable", str(ctx.exception).lower())
+        finally:
+            backend_app.id_proof._OCR_ENGINE = old_engine
+            backend_app.id_proof._OCR_INIT_ERROR = old_err
+            backend_app.id_proof._ocr_once = old_ocr_once
+            backend_app.id_proof._vision_providers = old_vision
+
+    def test_id_proof_supports_both_rapidocr_v3_and_legacy_tuple_outputs(self) -> None:
+        from types import SimpleNamespace
+
+        v3_out = SimpleNamespace(txts=("Government of India", "9791 8719 9558"))
+        self.assertEqual(
+            backend_app.id_proof._extract_ocr_lines(v3_out),
+            ["Government of India", "9791 8719 9558"],
+        )
+        self.assertEqual(backend_app.id_proof._extract_ocr_lines(SimpleNamespace(txts=None)), [])
+
+        legacy_out = ([[None, "INCOME TAX DEPARTMENT", 0.99], [None, "ABCDE1234F", 0.98]], [0.1, 0.2])
+        self.assertEqual(
+            backend_app.id_proof._extract_ocr_lines(legacy_out),
+            ["INCOME TAX DEPARTMENT", "ABCDE1234F"],
+        )
+
     def test_bulk_invite_generation_up_to_500_links(self) -> None:
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
             old_db = backend_app.DB_PATH

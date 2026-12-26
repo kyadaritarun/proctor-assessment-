@@ -6,6 +6,7 @@ import base64
 import io
 import json
 import re
+import sys
 from threading import Lock
 from typing import Any
 
@@ -16,6 +17,7 @@ from PIL import Image, ImageFilter, ImageOps, ImageStat
 import ai_agent
 
 _OCR_ENGINE = None
+_OCR_INIT_ERROR: str | None = None
 _OCR_INIT_LOCK = Lock()
 
 PAN_RE = re.compile(r"\b[A-Z]{5}[0-9]{4}[A-Z]\b")
@@ -34,10 +36,12 @@ AADHAAR_HINTS = (
     "UNIQUE IDENTIFICATION",
     "MERA AADHAAR",
     "GOVERNMENT OF INDIA",
+    "GOVT OF INDIA",
     "ENROLMENT NO",
     "ENROLLMENT NO",
     "YOUR AADHAAR",
     "MAADHAAR",
+    "VIRTUAL ID",
 )
 VISION_PROMPT = (
     "You check exam identity uploads. Look at the image and decide what it is.\n"
@@ -267,12 +271,21 @@ def _classify_with_openai(base_url: str, api_key: str, model: str, image_b64: st
 
 
 def _ocr_engine():
-    global _OCR_ENGINE
+    global _OCR_ENGINE, _OCR_INIT_ERROR
     with _OCR_INIT_LOCK:
         if _OCR_ENGINE is None:
-            from rapidocr_onnxruntime import RapidOCR
+            try:
+                try:
+                    from rapidocr import RapidOCR
+                except ImportError:
+                    from rapidocr_onnxruntime import RapidOCR
 
-            _OCR_ENGINE = RapidOCR()
+                _OCR_ENGINE = RapidOCR()
+                _OCR_INIT_ERROR = None
+            except Exception as exc:  # noqa: BLE001
+                _OCR_INIT_ERROR = f"{type(exc).__name__}: {exc}"
+                print(f"[id_proof] RapidOCR failed to initialize: {_OCR_INIT_ERROR}", file=sys.stderr)
+                raise
     return _OCR_ENGINE
 
 
@@ -303,18 +316,26 @@ def _resize_for_ocr(image: Image.Image, target_max: int = 900, min_upscale: int 
     return image
 
 
+def _extract_ocr_lines(raw_result: Any) -> list[str]:
+    if hasattr(raw_result, "txts"):
+        txts = getattr(raw_result, "txts")
+        return [str(t) for t in (txts or ()) if t]
+    items = raw_result[0] if isinstance(raw_result, tuple) and raw_result else raw_result
+    lines: list[str] = []
+    if items:
+        for item in items:
+            if isinstance(item, (list, tuple)) and len(item) >= 2 and item[1]:
+                lines.append(str(item[1]))
+    return lines
+
+
 def _ocr_once(image: Image.Image) -> str:
     try:
         arr = np.asarray(image)
-        result, _ = _ocr_engine()(arr, use_cls=False)
+        raw_result = _ocr_engine()(arr, use_cls=False)
     except Exception:
         return ""
-    lines: list[str] = []
-    if result:
-        for item in result:
-            if len(item) >= 2 and item[1]:
-                lines.append(str(item[1]))
-    return "\n".join(lines)
+    return "\n".join(_extract_ocr_lines(raw_result))
 
 
 def _ocr_variants(image: Image.Image):  # type: ignore[no-untyped-def]
@@ -330,6 +351,8 @@ def read_card_text(image: Image.Image) -> str:
     best = ""
     for idx, variant in enumerate(_ocr_variants(image)):
         text = _ocr_once(variant)
+        if _OCR_INIT_ERROR and _OCR_ENGINE is None:
+            break
         if len(text) > len(best):
             best = text
         if text.strip() and classify_ocr_text(text).get("ok"):
@@ -401,6 +424,10 @@ def analyze_id_proof(shot: str, overrides: dict[str, str] | None = None) -> dict
     ocr_text = read_card_text(image)
     if ocr_text.strip():
         return classify_ocr_text(ocr_text)
+    if _OCR_INIT_ERROR:
+        if _vision_providers(overrides):
+            return classify_with_vision(image, overrides)
+        raise ValueError("Automated ID OCR service is unavailable on the server. Contact an administrator.")
     return {
         "ok": False,
         "documentType": "other",
