@@ -40,9 +40,9 @@ export function IdCheckStep({ candidateName, inviteCode, onApproved }: IdCheckSt
   return (
     <div className="id-check-step">
       <h2>Centre ID check</h2>
-      <p>Upload a PAN card or Aadhaar card. The photo is checked automatically. A normal picture cannot start a real sitting.</p>
+      <p>Upload any clear photo of a PAN card, Aadhaar card, or e-Aadhaar letter. The photo is checked automatically. A normal picture cannot start a real sitting.</p>
       <label className="field">
-        <span>PAN or Aadhaar photo (JPG or PNG)</span>
+        <span>PAN or Aadhaar photo (JPG, PNG, or phone photo)</span>
         <input
           type="file"
           accept="image/jpeg,image/png,image/webp,image/bmp,.jpg,.jpeg,.png,.webp"
@@ -109,12 +109,12 @@ async function resizeIdPhoto(file: File): Promise<string> {
     throw new Error("This file could not be opened as a photo. Upload a JPG or PNG picture of the PAN or Aadhaar card.");
   }
   const canvas = document.createElement("canvas");
-  const scale = Math.min(1, 720 / Math.max(width, height));
+  const scale = Math.min(1, 1280 / Math.max(width, height));
   canvas.width = Math.max(1, Math.round(width * scale));
   canvas.height = Math.max(1, Math.round(height * scale));
   const ctx = canvas.getContext("2d");
   if (!ctx) throw new Error("This file could not be opened as a photo. Upload a JPG or PNG picture of the PAN or Aadhaar card.");
   ctx.drawImage(source, 0, 0, canvas.width, canvas.height);
   if ("close" in source) source.close();
-  return canvas.toDataURL("image/jpeg", 0.72);
+  return canvas.toDataURL("image/jpeg", 0.84);
 }

@@ -34,6 +34,18 @@ class IdProofTests(unittest.TestCase):
         self.assertTrue(pan_with_india["ok"])
         self.assertEqual(pan_with_india["documentType"], "pan")
 
+        glued_aadhaar = id_proof.classify_ocr_text(
+            "GovernmentofIndia\n/DOB:01/01/1990\n/FEMALE\n234567890123\nVID:1111222233334444"
+        )
+        self.assertTrue(glued_aadhaar["ok"])
+        self.assertEqual(glued_aadhaar["documentType"], "aadhaar")
+
+        letter = id_proof.classify_ocr_text(
+            "Unique Identification Authority of India Enrolment No 1234 Your Aadhaar No 2345 6789 0123"
+        )
+        self.assertTrue(letter["ok"])
+        self.assertEqual(letter["documentType"], "aadhaar")
+
     def test_model_json_requires_a_readable_pan_or_aadhaar(self) -> None:
         accepted = id_proof.result_from_model({"document": "pan", "readable": True, "reason": "card"})
         self.assertTrue(accepted["ok"])
@@ -55,6 +67,24 @@ class IdProofTests(unittest.TestCase):
         draw.rectangle((20, 20, 400, 240), outline=(240, 240, 240), width=4)
         draw.text((40, 80), "INCOME TAX DEPARTMENT", fill=(255, 255, 255))
         self.assertFalse(id_proof.image_too_unclear(card))
+
+    def test_id_check_accepts_pan_text_without_an_ai_key(self) -> None:
+        card = Image.new("RGB", (420, 260), (32, 78, 140))
+        draw = ImageDraw.Draw(card)
+        draw.rectangle((20, 20, 400, 240), outline=(240, 240, 240), width=4)
+        draw.text((40, 80), "INCOME TAX DEPARTMENT", fill=(255, 255, 255))
+
+        def fake_read(_image: Image.Image) -> str:
+            return "INCOME TAX DEPARTMENT PERMANENT ACCOUNT NUMBER ABCDE1234F"
+
+        old_read = id_proof.read_card_text
+        id_proof.read_card_text = fake_read  # type: ignore[method-assign]
+        try:
+            result = id_proof.analyze_id_proof(jpeg_shot(card))
+        finally:
+            id_proof.read_card_text = old_read
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["documentType"], "pan")
 
 
 if __name__ == "__main__":

@@ -9,19 +9,20 @@ import re
 from typing import Any
 
 import httpx
-from PIL import Image, ImageFilter, ImageStat
+from PIL import Image, ImageFilter, ImageOps, ImageStat
 
 import ai_agent
 
 _OCR_ENGINE = None
 
 PAN_RE = re.compile(r"\b[A-Z]{5}[0-9]{4}[A-Z]\b")
-AADHAAR_RE = re.compile(r"\b\d{4}\s?\d{4}\s?\d{4}\b")
 PAN_HINTS = (
     "INCOME TAX",
     "PERMANENT ACCOUNT",
     "PAN CARD",
     "INCOME TAX DEPARTMENT",
+    "E PAN",
+    "EPAN",
 )
 AADHAAR_HINTS = (
     "AADHAAR",
@@ -30,6 +31,10 @@ AADHAAR_HINTS = (
     "UNIQUE IDENTIFICATION",
     "MERA AADHAAR",
     "GOVERNMENT OF INDIA",
+    "ENROLMENT NO",
+    "ENROLLMENT NO",
+    "YOUR AADHAAR",
+    "MAADHAAR",
 )
 VISION_PROMPT = (
     "You check exam identity uploads. Look at the image and decide what it is.\n"
@@ -42,6 +47,18 @@ VISION_PROMPT = (
     "- readable=false if the card is blurry, cropped, or the printed text cannot be read.\n"
     "- Do not return ID numbers, names, addresses, or dates of birth."
 )
+TEXT_PROMPT = (
+    "You check exam identity uploads from OCR text read off the photo.\n"
+    "Return JSON only, with no markdown:\n"
+    '{"document":"pan"|"aadhaar"|"other","readable":true|false,"reason":"short"}\n'
+    "Rules:\n"
+    "- document=pan only if the text is from an Indian PAN card.\n"
+    "- document=aadhaar only if the text is from an Indian Aadhaar card.\n"
+    "- document=other for a selfie, room photo, screenshot, or any other picture.\n"
+    "- readable=false if the card text is too incomplete to identify the document.\n"
+    "- Do not return ID numbers, names, addresses, or dates of birth."
+)
+VISION_MODEL_HINTS = ("vision", "llava", "bakllava", "minicpm-v", "qwen2-vl", "qwen2.5-vl", "gpt-4o", "gpt-4.1", "gemini")
 
 
 def decode_shot(shot: str) -> tuple[bytes, str]:
@@ -81,16 +98,27 @@ def image_too_unclear(image: Image.Image) -> bool:
     return sharpness < 18 or brightness < 28 or brightness > 245
 
 
+def _compact_ocr(text: str) -> str:
+    return re.sub(r"[^A-Z0-9]", "", (text or "").upper())
+
+
 def classify_ocr_text(text: str) -> dict[str, object]:
     upper = re.sub(r"\s+", " ", (text or "").upper())
-    pan_hit = bool(PAN_RE.search(upper)) or any(hint in upper for hint in PAN_HINTS)
-    aadhaar_hit = bool(AADHAAR_RE.search(upper.replace(" ", ""))) or any(hint in upper for hint in AADHAAR_HINTS)
+    compact = _compact_ocr(text)
+    pan_hit = bool(PAN_RE.search(upper)) or bool(re.search(r"[A-Z]{5}[0-9]{4}[A-Z]", compact)) or any(
+        hint.replace(" ", "") in compact for hint in PAN_HINTS
+    )
+    aadhaar_hit = (
+        bool(re.search(r"(?<!\d)\d{12}(?!\d)", compact))
+        or "VID" in compact
+        or any(hint.replace(" ", "") in compact for hint in AADHAAR_HINTS)
+    )
     if pan_hit and not aadhaar_hit:
         return {"ok": True, "documentType": "pan", "message": "PAN card accepted."}
     if aadhaar_hit and not pan_hit:
         return {"ok": True, "documentType": "aadhaar", "message": "Aadhaar card accepted."}
     if pan_hit and aadhaar_hit:
-        if "AADHAAR" in upper or "UIDAI" in upper:
+        if "AADHAAR" in compact or "UIDAI" in compact or "VID" in compact:
             return {"ok": True, "documentType": "aadhaar", "message": "Aadhaar card accepted."}
         return {"ok": True, "documentType": "pan", "message": "PAN card accepted."}
     return {
@@ -143,15 +171,34 @@ def _jpeg_payload(image: Image.Image) -> tuple[str, str]:
     return base64.b64encode(buffer.getvalue()).decode("ascii"), "image/jpeg"
 
 
-def _vision_providers(overrides: dict[str, str] | None) -> list[tuple[str, dict[str, str]]]:
+def _configured_providers(overrides: dict[str, str] | None) -> list[tuple[str, dict[str, str]]]:
     cfg = ai_agent.resolve_ai_config(overrides)
     providers: dict[str, dict[str, str]] = cfg["providers"]  # type: ignore[assignment]
+    preferred = str(cfg["preferredProvider"])
+    order = list(ai_agent.PROVIDER_IDS)
+    if preferred != "auto" and preferred in providers:
+        order = [preferred, *[pid for pid in order if pid != preferred]]
     ordered: list[tuple[str, dict[str, str]]] = []
-    for pid in ("gemini", "openai", "antigravity"):
+    for pid in order:
         info = providers.get(pid) or {}
-        if info.get("apiKey"):
+        if info.get("apiKey") and (pid != "custom" or info.get("baseUrl")):
             ordered.append((pid, info))
     return ordered
+
+
+def _supports_vision(pid: str, model: str) -> bool:
+    if pid in {"gemini", "openai", "antigravity"}:
+        return True
+    lower = (model or "").lower()
+    return any(hint in lower for hint in VISION_MODEL_HINTS)
+
+
+def _vision_providers(overrides: dict[str, str] | None) -> list[tuple[str, dict[str, str]]]:
+    return [(pid, info) for pid, info in _configured_providers(overrides) if _supports_vision(pid, info.get("model") or "")]
+
+
+def _provider_timeout(pid: str, info: dict[str, str]) -> float:
+    return 180.0 if ai_agent._is_local_ollama(pid, info.get("baseUrl") or "") else 45.0
 
 
 def _classify_with_gemini(api_key: str, model: str, image_b64: str, mime: str) -> dict[str, Any]:
@@ -224,7 +271,7 @@ def _ocr_engine():
     return _OCR_ENGINE
 
 
-def read_card_text(image: Image.Image) -> str:
+def _ocr_once(image: Image.Image) -> str:
     try:
         result, _ = _ocr_engine()(image)
     except Exception:
@@ -237,11 +284,62 @@ def read_card_text(image: Image.Image) -> str:
     return "\n".join(lines)
 
 
+def _ocr_variants(image: Image.Image) -> list[Image.Image]:
+    variants = [image]
+    longest = max(image.size)
+    if longest < 1100:
+        scale = 1100 / longest
+        variants.append(
+            image.resize(
+                (max(1, int(image.width * scale)), max(1, int(image.height * scale))),
+                Image.Resampling.LANCZOS,
+            )
+        )
+    variants.append(ImageOps.autocontrast(image))
+    for angle in (90, 180, 270):
+        variants.append(image.rotate(angle, expand=True))
+    return variants
+
+
+def read_card_text(image: Image.Image) -> str:
+    best = ""
+    for variant in _ocr_variants(image):
+        text = _ocr_once(variant)
+        if len(text) > len(best):
+            best = text
+        if text.strip() and classify_ocr_text(text).get("ok"):
+            return text
+    return best
+
+
 def classify_with_ocr(image: Image.Image) -> dict[str, object] | None:
     text = read_card_text(image)
     if not text.strip():
         return None
     return classify_ocr_text(text)
+
+
+def classify_text_with_ai(text: str, overrides: dict[str, str] | None = None) -> dict[str, object]:
+    last_error: Exception | None = None
+    user_msg = f"{TEXT_PROMPT}\n\nOCR text:\n{(text or '').strip()[:4000]}"
+    for pid, info in _configured_providers(overrides):
+        try:
+            raw, _model = ai_agent._call_provider_once(
+                pid,
+                info,
+                "You classify exam ID OCR text. Return JSON only.",
+                user_msg,
+                timeout_sec=_provider_timeout(pid, info),
+                force_json_object=ai_agent._is_local_ollama(pid, info.get("baseUrl") or ""),
+                temperature=0.1,
+            )
+            return result_from_model(parse_model_json(raw))
+        except (httpx.HTTPError, ValueError, KeyError, json.JSONDecodeError, RuntimeError) as exc:
+            last_error = exc
+            continue
+    if last_error:
+        raise ValueError("The ID checker could not finish. Try the same photo again.") from last_error
+    raise ValueError("The ID checker could not finish. Try the same photo again.")
 
 
 def classify_with_vision(image: Image.Image, overrides: dict[str, str] | None = None) -> dict[str, object]:
@@ -272,12 +370,11 @@ def analyze_id_proof(shot: str, overrides: dict[str, str] | None = None) -> dict
             "documentType": "other",
             "message": "The photo is too dark, bright, or blurry. Upload a clear photo of the PAN or Aadhaar card.",
         }
-    ocr_result = classify_with_ocr(image)
-    if ocr_result and ocr_result.get("ok"):
-        return ocr_result
-    try:
-        return classify_with_vision(image, overrides)
-    except ValueError:
-        if ocr_result:
-            return ocr_result
-        raise
+    ocr_text = read_card_text(image)
+    if ocr_text.strip():
+        return classify_ocr_text(ocr_text)
+    return {
+        "ok": False,
+        "documentType": "other",
+        "message": "This does not look like a PAN or Aadhaar card. Upload a clear photo of the card.",
+    }
