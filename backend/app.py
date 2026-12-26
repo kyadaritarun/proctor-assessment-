@@ -29,6 +29,7 @@ from fastapi.responses import Response, StreamingResponse
 from pydantic import BaseModel, Field
 
 import ai_agent
+import id_proof
 
 try:
     from cryptography.fernet import Fernet, InvalidToken
@@ -108,6 +109,11 @@ STAFF_PASSWORD = os.environ.get("PROCTOR_STAFF_PASSWORD", "centre-staff")
 ADMIN_PASSWORD = os.environ.get("PROCTOR_ADMIN_PASSWORD", "").strip() or STAFF_PASSWORD
 CONSOLE_PASSWORD = os.environ.get("PROCTOR_CONSOLE_PASSWORD", "").strip() or STAFF_PASSWORD
 REQUIRE_INVITE = env_bool("PROCTOR_REQUIRE_INVITE", False)
+REQUIRE_DESKTOP = env_bool("PROCTOR_REQUIRE_DESKTOP", False)
+REQUIRE_ID_CHECK = env_bool("PROCTOR_REQUIRE_ID_CHECK", True)
+HEARTBEAT_STALE_SEC = max(8, env_int("PROCTOR_HEARTBEAT_STALE_SEC", 15))
+MAX_CLIP_BYTES = env_int("PROCTOR_MAX_CLIP_BYTES", 8_000_000)
+RECORDINGS_DIR = Path(__file__).with_name("recordings")
 SESSION_TTL_HOURS = max(1, env_int("PROCTOR_SESSION_TTL_HOURS", 12))
 LOGIN_MAX_ATTEMPTS = max(3, env_int("PROCTOR_LOGIN_MAX_ATTEMPTS", 10))
 LOGIN_WINDOW_SEC = max(30, env_int("PROCTOR_LOGIN_WINDOW_SEC", 300))
@@ -338,6 +344,33 @@ def init_db() -> None:
               key TEXT PRIMARY KEY,
               value TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS id_checks (
+              id TEXT PRIMARY KEY,
+              candidate_name TEXT NOT NULL,
+              invite_code TEXT,
+              id_shot TEXT NOT NULL,
+              status TEXT NOT NULL,
+              created_at TEXT NOT NULL,
+              reviewed_at TEXT,
+              reviewer TEXT,
+              document_type TEXT,
+              detect_reason TEXT
+            );
+            CREATE TABLE IF NOT EXISTS room_sessions (
+              id TEXT PRIMARY KEY,
+              token TEXT NOT NULL,
+              attempt_id TEXT,
+              room_shot TEXT,
+              updated_at TEXT,
+              created_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS screen_chunks (
+              attempt_id TEXT NOT NULL,
+              seq INTEGER NOT NULL,
+              path TEXT NOT NULL,
+              created_at TEXT NOT NULL,
+              PRIMARY KEY (attempt_id, seq)
+            );
             CREATE TABLE IF NOT EXISTS ai_jobs (
               id TEXT PRIMARY KEY,
               skill TEXT NOT NULL,
@@ -375,7 +408,19 @@ def init_db() -> None:
         ensure_column(conn, "invites", "skill", "TEXT")
         ensure_column(conn, "invites", "question_count", "INTEGER")
         ensure_column(conn, "attempts", "skill", "TEXT")
+        ensure_column(conn, "attempts", "heartbeat_lost_at", "TEXT")
+        ensure_column(conn, "attempts", "live_face_shot", "TEXT")
+        ensure_column(conn, "attempts", "live_room_shot", "TEXT")
+        ensure_column(conn, "attempts", "live_screen_shot", "TEXT")
+        ensure_column(conn, "attempts", "live_at", "TEXT")
+        ensure_column(conn, "attempts", "id_check_id", "TEXT")
+        ensure_column(conn, "attempts", "room_session_id", "TEXT")
+        ensure_column(conn, "attempts", "room_scan_path", "TEXT")
+        ensure_column(conn, "id_checks", "document_type", "TEXT")
+        ensure_column(conn, "id_checks", "detect_reason", "TEXT")
+        RECORDINGS_DIR.mkdir(parents=True, exist_ok=True)
         purge_snapshots(conn)
+        purge_recordings(conn)
         purge_expired_sessions(conn)
         conn.commit()
         conn.close()
@@ -384,6 +429,29 @@ def init_db() -> None:
 def purge_snapshots(conn: sqlite3.Connection) -> None:
     cutoff = int((now_utc() - timedelta(days=SNAPSHOT_DAYS)).timestamp() * 1000)
     conn.execute("UPDATE events SET shot = NULL WHERE shot IS NOT NULL AND wall < ?", (cutoff,))
+    conn.execute(
+        "UPDATE attempts SET live_face_shot = NULL, live_room_shot = NULL, live_screen_shot = NULL WHERE live_at IS NOT NULL AND live_at < ?",
+        ((now_utc() - timedelta(days=SNAPSHOT_DAYS)).isoformat(),),
+    )
+
+
+def purge_recordings(conn: sqlite3.Connection) -> None:
+    cutoff = (now_utc() - timedelta(days=SNAPSHOT_DAYS)).isoformat()
+    rows = conn.execute("SELECT attempt_id, seq, path FROM screen_chunks WHERE created_at < ?", (cutoff,)).fetchall()
+    for row in rows:
+        path = Path(row["path"])
+        if path.is_file():
+            path.unlink(missing_ok=True)
+    conn.execute("DELETE FROM screen_chunks WHERE created_at < ?", (cutoff,))
+    stale = conn.execute(
+        "SELECT id, room_scan_path FROM attempts WHERE room_scan_path IS NOT NULL AND started_at < ?",
+        (cutoff,),
+    ).fetchall()
+    for row in stale:
+        path = Path(row["room_scan_path"])
+        if path.is_file():
+            path.unlink(missing_ok=True)
+        conn.execute("UPDATE attempts SET room_scan_path = NULL WHERE id = ?", (row["id"],))
 
 
 def purge_expired_sessions(conn: sqlite3.Connection) -> None:
@@ -421,8 +489,54 @@ def remaining_for_row(row: sqlite3.Row, now: datetime) -> int:
     keys = row.keys()
     extra = int(row["extra_ms"] or 0) if "extra_ms" in keys else 0
     paused_at = row["paused_at"] if "paused_at" in keys else None
-    effective_now = parse_time(paused_at) if paused_at else now
+    lost_at = row["heartbeat_lost_at"] if "heartbeat_lost_at" in keys else None
+    freeze_at = paused_at or lost_at
+    effective_now = parse_time(freeze_at) if freeze_at else now
     return remaining_ms(parse_time(row["started_at"]), int(row["duration_ms"]), effective_now, extra)
+
+
+def desktop_client(client_header: str | None) -> bool:
+    return bool(client_header and client_header.strip().lower().startswith("desktop"))
+
+
+def require_real_sitting_client(profile_id: str, client_header: str | None) -> None:
+    if not REQUIRE_DESKTOP or profile_id == "practice":
+        return
+    if not desktop_client(client_header):
+        raise HTTPException(status_code=403, detail="This sitting must be taken in the Windows app")
+
+
+def require_approved_id_check(conn: sqlite3.Connection, profile_id: str, id_check_id: str | None) -> None:
+    if not REQUIRE_ID_CHECK or profile_id == "practice":
+        return
+    if not id_check_id:
+        raise HTTPException(status_code=403, detail="Upload a PAN or Aadhaar card before this sitting")
+    row = conn.execute("SELECT * FROM id_checks WHERE id = ?", (id_check_id,)).fetchone()
+    if row is None or row["status"] != "approved":
+        raise HTTPException(status_code=403, detail="The centre has not approved this ID check")
+
+
+def apply_heartbeat_watch(conn: sqlite3.Connection, attempt_id: str) -> None:
+    row = conn.execute("SELECT * FROM attempts WHERE id = ?", (attempt_id,)).fetchone()
+    if row is None or row["status"] != "in_progress":
+        return
+    keys = row.keys()
+    if "paused_at" in keys and row["paused_at"]:
+        return
+    last = row["last_heartbeat_at"] if "last_heartbeat_at" in keys and row["last_heartbeat_at"] else row["started_at"]
+    age = (now_utc() - parse_time(last)).total_seconds()
+    lost = row["heartbeat_lost_at"] if "heartbeat_lost_at" in keys else None
+    if age >= HEARTBEAT_STALE_SEC and not lost:
+        conn.execute("UPDATE attempts SET heartbeat_lost_at = ? WHERE id = ?", (now_iso(), attempt_id))
+        conn.commit()
+        return
+    if age < HEARTBEAT_STALE_SEC and lost:
+        lost_ms = max(0, int((now_utc() - parse_time(lost)).total_seconds() * 1000))
+        conn.execute(
+            "UPDATE attempts SET heartbeat_lost_at = NULL, extra_ms = COALESCE(extra_ms, 0) + ? WHERE id = ?",
+            (lost_ms, attempt_id),
+        )
+        conn.commit()
 
 
 def choice_key(conn: sqlite3.Connection, allowed_ids: set[str] | None = None) -> dict[str, str]:
@@ -764,10 +878,32 @@ class AttemptIn(BaseModel):
     durationMs: int = Field(gt=0)
     inviteCode: str | None = None
     skill: str | None = None
+    idCheckId: str | None = None
+    roomSessionId: str | None = None
 
 
 class AnswersIn(BaseModel):
     answers: dict[str, str]
+
+
+class LiveIn(BaseModel):
+    faceShot: str | None = None
+    roomShot: str | None = None
+    screenShot: str | None = None
+
+
+class IdCheckIn(BaseModel):
+    candidateName: str = Field(min_length=1, max_length=80)
+    inviteCode: str | None = None
+    idShot: str
+
+
+class IdReviewIn(BaseModel):
+    status: str
+
+
+class RoomFrameIn(BaseModel):
+    shot: str
 
 
 class EventIn(BaseModel):
@@ -916,7 +1052,14 @@ class AttemptOut(BaseModel):
     deadlineAt: str
     remainingMs: int
     pausedByProctor: bool = False
+    pausedByHeartbeat: bool = False
     extraMs: int = 0
+    liveFaceShot: str | None = None
+    liveRoomShot: str | None = None
+    liveScreenShot: str | None = None
+    liveAt: str | None = None
+    roomScanReady: bool = False
+    screenChunkCount: int = 0
     proctorMessage: str | None = None
     proctorMessageAt: str | None = None
     terminatedReason: str | None = None
@@ -934,6 +1077,7 @@ CRITICAL_SIGNALS = {
     "exam_locked",
     "background_app",
     "prohibited_object",
+    "devtools_open",
 }
 MAJOR_SIGNALS = {"left_exam", "camera_off", "microphone_off", "fullscreen_exit", "proctor_terminated"}
 
@@ -1059,6 +1203,8 @@ def close_if_expired(conn: sqlite3.Connection, attempt_id: str) -> None:
         return
     if "paused_at" in row.keys() and row["paused_at"]:
         return
+    if "heartbeat_lost_at" in row.keys() and row["heartbeat_lost_at"]:
+        return
     if now_utc() <= deadline_for(row):
         return
     answers = json.loads(row["answers_json"] or "{}")
@@ -1082,6 +1228,7 @@ def load_attempt(
     include_token: bool = False,
     include_results: bool = False,
 ) -> AttemptOut:
+    apply_heartbeat_watch(conn, attempt_id)
     close_if_expired(conn, attempt_id)
     row = conn.execute("SELECT * FROM attempts WHERE id = ?", (attempt_id,)).fetchone()
     if row is None:
@@ -1145,7 +1292,18 @@ def load_attempt(
         deadlineAt=deadline.isoformat(),
         remainingMs=remaining_for_row(row, now),
         pausedByProctor=bool(row["paused_at"]) if "paused_at" in keys else False,
+        pausedByHeartbeat=bool(row["heartbeat_lost_at"]) if "heartbeat_lost_at" in keys else False,
         extraMs=int(row["extra_ms"] or 0) if "extra_ms" in keys else 0,
+        liveFaceShot=decrypt_shot(row["live_face_shot"]) if include_shot and "live_face_shot" in keys else None,
+        liveRoomShot=decrypt_shot(row["live_room_shot"]) if include_shot and "live_room_shot" in keys else None,
+        liveScreenShot=decrypt_shot(row["live_screen_shot"]) if include_shot and "live_screen_shot" in keys else None,
+        liveAt=row["live_at"] if include_shot and "live_at" in keys else None,
+        roomScanReady=bool(row["room_scan_path"]) if "room_scan_path" in keys else False,
+        screenChunkCount=int(
+            conn.execute("SELECT COUNT(*) AS n FROM screen_chunks WHERE attempt_id = ?", (attempt_id,)).fetchone()["n"]
+        )
+        if include_shot
+        else 0,
         proctorMessage=row["proctor_message"] if "proctor_message" in keys else None,
         proctorMessageAt=row["proctor_message_at"] if "proctor_message_at" in keys else None,
         terminatedReason=row["terminated_reason"] if "terminated_reason" in keys else None,
@@ -1272,6 +1430,8 @@ def health() -> dict[str, object]:
         "ok": True,
         "snapshotDays": SNAPSHOT_DAYS,
         "requireInvite": REQUIRE_INVITE,
+        "requireDesktop": REQUIRE_DESKTOP,
+        "requireIdCheck": REQUIRE_ID_CHECK,
         "questionCount": q_count,
         "totalQuestionCount": total_count,
         "questionsPerSitting": per_sitting,
@@ -2347,7 +2507,10 @@ def _maybe_replenish_skill(skill_val: str | None) -> None:
 
 
 @app.post("/api/attempts", response_model=AttemptOut)
-def create_attempt(body: AttemptIn) -> AttemptOut:
+def create_attempt(
+    body: AttemptIn,
+    x_proctor_client: str | None = Header(default=None),
+) -> AttemptOut:
     invite_code = body.inviteCode.strip().upper() if body.inviteCode else None
     if REQUIRE_INVITE and not invite_code:
         raise HTTPException(status_code=403, detail="An invite code is required to start this assessment")
@@ -2369,9 +2532,12 @@ def create_attempt(body: AttemptIn) -> AttemptOut:
                     limit_count = int(invite["question_count"])
                 if invite["candidate_name"]:
                     candidate_name = invite["candidate_name"]
-                conn.execute("UPDATE invites SET used_count = used_count + 1 WHERE code = ?", (invite_code,))
             if profile_id not in PROFILES:
                 raise HTTPException(status_code=400, detail="Unknown security level")
+            require_real_sitting_client(profile_id, x_proctor_client)
+            require_approved_id_check(conn, profile_id, body.idCheckId)
+            if invite_code:
+                conn.execute("UPDATE invites SET used_count = used_count + 1 WHERE code = ?", (invite_code,))
             if skill_val:
                 check_info = analyze_skill_in_db(conn, skill_val)
                 exact = check_info.get("exactMatch")
@@ -2386,9 +2552,10 @@ def create_attempt(body: AttemptIn) -> AttemptOut:
                 """
                 INSERT INTO attempts (
                   id, candidate_name, profile_id, skill, exam_title, duration_ms,
-                  status, started_at, candidate_token, invite_code, question_order_json, last_heartbeat_at
+                  status, started_at, candidate_token, invite_code, question_order_json, last_heartbeat_at,
+                  id_check_id, room_session_id
                 )
-                VALUES (?, ?, ?, ?, ?, ?, 'in_progress', ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, 'in_progress', ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     attempt_id,
@@ -2402,8 +2569,15 @@ def create_attempt(body: AttemptIn) -> AttemptOut:
                     invite_code,
                     json.dumps(question_order),
                     now_iso(),
+                    body.idCheckId,
+                    body.roomSessionId,
                 ),
             )
+            if body.roomSessionId:
+                conn.execute(
+                    "UPDATE room_sessions SET attempt_id = ? WHERE id = ?",
+                    (attempt_id, body.roomSessionId),
+                )
             conn.commit()
             attempt = load_attempt(conn, attempt_id, include_token=True)
         except Exception:
@@ -2498,9 +2672,323 @@ def heartbeat_attempt(
         if row["status"] == "in_progress":
             conn.execute("UPDATE attempts SET last_heartbeat_at = ? WHERE id = ?", (now_iso(), attempt_id))
             conn.commit()
+            apply_heartbeat_watch(conn, attempt_id)
         attempt = load_attempt(conn, attempt_id)
         conn.close()
     return attempt
+
+
+def _clip_shot(value: str | None) -> str | None:
+    if not value or len(value) > MAX_SHOT_BYTES:
+        return None
+    return encrypt_shot(value)
+
+
+@app.post("/api/id-checks")
+def create_id_check(body: IdCheckIn) -> dict[str, object]:
+    if not body.idShot or len(body.idShot) > MAX_SHOT_BYTES * 2:
+        raise HTTPException(status_code=400, detail="Upload a clear photo of the PAN or Aadhaar card")
+    overrides: dict[str, str] = {}
+    with lock:
+        conn = connect()
+        overrides = load_ai_overrides(conn)
+        conn.close()
+    try:
+        analysis = id_proof.analyze_id_proof(body.idShot, overrides)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    status = "approved" if analysis.get("ok") else "rejected"
+    document_type = str(analysis.get("documentType") or "other")
+    message = str(analysis.get("message") or "")
+    check_id = f"ID-{uuid.uuid4().hex[:8].upper()}"
+    reviewed_at = now_iso()
+    with lock:
+        conn = connect()
+        conn.execute(
+            """
+            INSERT INTO id_checks (
+              id, candidate_name, invite_code, id_shot, status, created_at,
+              reviewed_at, reviewer, document_type, detect_reason
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, 'auto', ?, ?)
+            """,
+            (
+                check_id,
+                body.candidateName.strip(),
+                body.inviteCode.strip().upper() if body.inviteCode else None,
+                encrypt_shot(body.idShot),
+                status,
+                now_iso(),
+                reviewed_at,
+                document_type,
+                message,
+            ),
+        )
+        conn.commit()
+        conn.close()
+    return {
+        "id": check_id,
+        "status": status,
+        "documentType": document_type,
+        "message": message,
+    }
+
+
+@app.get("/api/id-checks/{check_id}")
+def get_id_check(check_id: str) -> dict[str, object]:
+    with lock:
+        conn = connect()
+        row = conn.execute("SELECT * FROM id_checks WHERE id = ?", (check_id,)).fetchone()
+        conn.close()
+    if row is None:
+        raise HTTPException(status_code=404, detail="ID check not found")
+    keys = row.keys()
+    return {
+        "id": row["id"],
+        "candidateName": row["candidate_name"],
+        "status": row["status"],
+        "createdAt": row["created_at"],
+        "reviewedAt": row["reviewed_at"],
+        "documentType": row["document_type"] if "document_type" in keys else None,
+        "message": row["detect_reason"] if "detect_reason" in keys else None,
+    }
+
+
+@app.get("/api/staff/id-checks")
+def list_id_checks(authorization: str | None = Header(default=None)) -> list[dict[str, object]]:
+    require_staff(authorization)
+    with lock:
+        conn = connect()
+        rows = conn.execute("SELECT * FROM id_checks ORDER BY created_at DESC").fetchall()
+        conn.close()
+    return [
+        {
+            "id": row["id"],
+            "candidateName": row["candidate_name"],
+            "inviteCode": row["invite_code"],
+            "status": row["status"],
+            "createdAt": row["created_at"],
+            "reviewedAt": row["reviewed_at"],
+            "documentType": row["document_type"] if "document_type" in row.keys() else None,
+            "message": row["detect_reason"] if "detect_reason" in row.keys() else None,
+            "idShot": decrypt_shot(row["id_shot"]),
+        }
+        for row in rows
+    ]
+
+
+@app.post("/api/staff/id-checks/{check_id}/review")
+def review_id_check(
+    check_id: str,
+    body: IdReviewIn,
+    authorization: str | None = Header(default=None),
+) -> dict[str, object]:
+    role = require_staff(authorization)
+    status = body.status.strip().lower()
+    if status not in {"approved", "rejected"}:
+        raise HTTPException(status_code=400, detail="Status must be approved or rejected")
+    with lock:
+        conn = connect()
+        row = conn.execute("SELECT * FROM id_checks WHERE id = ?", (check_id,)).fetchone()
+        if row is None:
+            conn.close()
+            raise HTTPException(status_code=404, detail="ID check not found")
+        conn.execute(
+            "UPDATE id_checks SET status = ?, reviewed_at = ?, reviewer = ? WHERE id = ?",
+            (status, now_iso(), role, check_id),
+        )
+        record_audit(conn, role, "id_check_review", check_id, f"ID check {status}.")
+        conn.commit()
+        conn.close()
+    return {"id": check_id, "status": status}
+
+
+@app.post("/api/room-sessions")
+def create_room_session() -> dict[str, str]:
+    session_id = f"RM-{uuid.uuid4().hex[:8].upper()}"
+    token = secrets.token_urlsafe(18)
+    with lock:
+        conn = connect()
+        conn.execute(
+            "INSERT INTO room_sessions (id, token, created_at) VALUES (?, ?, ?)",
+            (session_id, token, now_iso()),
+        )
+        conn.commit()
+        conn.close()
+    return {"id": session_id, "token": token}
+
+
+@app.post("/api/room-sessions/{session_id}/frame")
+def post_room_frame(
+    session_id: str,
+    body: RoomFrameIn,
+    x_room_token: str | None = Header(default=None),
+) -> dict[str, object]:
+    shot = _clip_shot(body.shot)
+    if shot is None:
+        raise HTTPException(status_code=400, detail="Room camera frame is missing or too large")
+    with lock:
+        conn = connect()
+        row = conn.execute("SELECT * FROM room_sessions WHERE id = ?", (session_id,)).fetchone()
+        if row is None or not x_room_token or not hmac.compare_digest(row["token"], x_room_token):
+            conn.close()
+            raise HTTPException(status_code=401, detail="Room camera session is not valid")
+        conn.execute(
+            "UPDATE room_sessions SET room_shot = ?, updated_at = ? WHERE id = ?",
+            (shot, now_iso(), session_id),
+        )
+        if row["attempt_id"]:
+            conn.execute(
+                "UPDATE attempts SET live_room_shot = ?, live_at = ? WHERE id = ?",
+                (shot, now_iso(), row["attempt_id"]),
+            )
+        conn.commit()
+        conn.close()
+    return {"ok": True}
+
+
+@app.get("/api/room-sessions/{session_id}")
+def get_room_session(session_id: str) -> dict[str, object]:
+    with lock:
+        conn = connect()
+        row = conn.execute("SELECT id, room_shot, updated_at, attempt_id FROM room_sessions WHERE id = ?", (session_id,)).fetchone()
+        conn.close()
+    if row is None:
+        raise HTTPException(status_code=404, detail="Room camera session not found")
+    fresh = False
+    if row["updated_at"]:
+        fresh = (now_utc() - parse_time(row["updated_at"])).total_seconds() < 8
+    return {
+        "id": row["id"],
+        "live": fresh,
+        "updatedAt": row["updated_at"],
+        "attemptId": row["attempt_id"],
+        "shot": decrypt_shot(row["room_shot"]) if fresh else None,
+    }
+
+
+@app.post("/api/attempts/{attempt_id}/live", response_model=AttemptOut)
+def post_live_view(
+    attempt_id: str,
+    body: LiveIn,
+    x_candidate_token: str | None = Header(default=None),
+) -> AttemptOut:
+    with lock:
+        conn = connect()
+        row = conn.execute("SELECT * FROM attempts WHERE id = ?", (attempt_id,)).fetchone()
+        if row is None:
+            conn.close()
+            raise HTTPException(status_code=404, detail="Attempt not found")
+        require_candidate(row, x_candidate_token)
+        face = _clip_shot(body.faceShot)
+        room = _clip_shot(body.roomShot)
+        screen = _clip_shot(body.screenShot)
+        conn.execute(
+            """
+            UPDATE attempts
+            SET live_face_shot = COALESCE(?, live_face_shot),
+                live_room_shot = COALESCE(?, live_room_shot),
+                live_screen_shot = COALESCE(?, live_screen_shot),
+                live_at = ?
+            WHERE id = ?
+            """,
+            (face, room, screen, now_iso(), attempt_id),
+        )
+        conn.commit()
+        attempt = load_attempt(conn, attempt_id)
+        conn.close()
+    return attempt
+
+
+@app.post("/api/attempts/{attempt_id}/screen")
+async def post_screen_chunk(
+    attempt_id: str,
+    request: Request,
+    x_candidate_token: str | None = Header(default=None),
+) -> dict[str, object]:
+    payload = await request.body()
+    if not payload or len(payload) > MAX_CLIP_BYTES:
+        raise HTTPException(status_code=400, detail="Screen recording chunk is missing or too large")
+    with lock:
+        conn = connect()
+        row = conn.execute("SELECT * FROM attempts WHERE id = ?", (attempt_id,)).fetchone()
+        if row is None:
+            conn.close()
+            raise HTTPException(status_code=404, detail="Attempt not found")
+        require_candidate(row, x_candidate_token)
+        seq_row = conn.execute(
+            "SELECT COALESCE(MAX(seq), 0) AS n FROM screen_chunks WHERE attempt_id = ?",
+            (attempt_id,),
+        ).fetchone()
+        seq = int(seq_row["n"]) + 1
+        folder = RECORDINGS_DIR / attempt_id
+        folder.mkdir(parents=True, exist_ok=True)
+        path = folder / f"screen-{seq:04d}.webm"
+        path.write_bytes(payload)
+        conn.execute(
+            "INSERT INTO screen_chunks (attempt_id, seq, path, created_at) VALUES (?, ?, ?, ?)",
+            (attempt_id, seq, str(path), now_iso()),
+        )
+        conn.commit()
+        conn.close()
+    return {"seq": seq}
+
+
+@app.post("/api/attempts/{attempt_id}/room-scan")
+async def post_room_scan(
+    attempt_id: str,
+    request: Request,
+    x_candidate_token: str | None = Header(default=None),
+) -> dict[str, object]:
+    payload = await request.body()
+    if not payload or len(payload) > MAX_CLIP_BYTES:
+        raise HTTPException(status_code=400, detail="Room scan is missing or too large")
+    with lock:
+        conn = connect()
+        row = conn.execute("SELECT * FROM attempts WHERE id = ?", (attempt_id,)).fetchone()
+        if row is None:
+            conn.close()
+            raise HTTPException(status_code=404, detail="Attempt not found")
+        require_candidate(row, x_candidate_token)
+        folder = RECORDINGS_DIR / attempt_id
+        folder.mkdir(parents=True, exist_ok=True)
+        path = folder / "room-scan.webm"
+        path.write_bytes(payload)
+        conn.execute("UPDATE attempts SET room_scan_path = ? WHERE id = ?", (str(path), attempt_id))
+        conn.commit()
+        conn.close()
+    return {"ok": True}
+
+
+@app.get("/api/attempts/{attempt_id}/screen/{seq}")
+def get_screen_chunk(
+    attempt_id: str,
+    seq: int,
+    authorization: str | None = Header(default=None),
+) -> Response:
+    require_proctor(authorization)
+    with lock:
+        conn = connect()
+        row = conn.execute(
+            "SELECT path FROM screen_chunks WHERE attempt_id = ? AND seq = ?",
+            (attempt_id, seq),
+        ).fetchone()
+        conn.close()
+    if row is None or not Path(row["path"]).is_file():
+        raise HTTPException(status_code=404, detail="Screen recording chunk not found")
+    return Response(Path(row["path"]).read_bytes(), media_type="video/webm")
+
+
+@app.get("/api/attempts/{attempt_id}/room-scan")
+def get_room_scan(attempt_id: str, authorization: str | None = Header(default=None)) -> Response:
+    require_proctor(authorization)
+    with lock:
+        conn = connect()
+        row = conn.execute("SELECT room_scan_path FROM attempts WHERE id = ?", (attempt_id,)).fetchone()
+        conn.close()
+    if row is None or not row["room_scan_path"] or not Path(row["room_scan_path"]).is_file():
+        raise HTTPException(status_code=404, detail="Room scan not found")
+    return Response(Path(row["room_scan_path"]).read_bytes(), media_type="video/webm")
 
 
 @app.put("/api/attempts/{attempt_id}/answers", response_model=AttemptOut)
@@ -2520,9 +3008,14 @@ def save_answers(
         if row["status"] != "in_progress":
             conn.close()
             raise HTTPException(status_code=409, detail="Attempt is already closed")
+        apply_heartbeat_watch(conn, attempt_id)
+        row = conn.execute("SELECT * FROM attempts WHERE id = ?", (attempt_id,)).fetchone()
         if "paused_at" in row.keys() and row["paused_at"]:
             conn.close()
             raise HTTPException(status_code=409, detail="Exam is currently paused by the proctor")
+        if "heartbeat_lost_at" in row.keys() and row["heartbeat_lost_at"]:
+            conn.close()
+            raise HTTPException(status_code=409, detail="Exam is paused because the session server lost contact")
         if now_utc() > deadline_for(row):
             conn.close()
             raise HTTPException(status_code=409, detail="The server deadline has passed")

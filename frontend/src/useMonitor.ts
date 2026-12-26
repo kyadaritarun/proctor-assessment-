@@ -52,6 +52,7 @@ export interface MonitorState {
   events: DeskEvent[];
   attach: (node: HTMLVideoElement | null) => void;
   reset: () => void;
+  stream: MediaStream | null;
 }
 
 const LOCAL_WASM = envString("VITE_MEDIAPIPE_WASM_URL", "/mediapipe/wasm");
@@ -152,6 +153,7 @@ async function loadLandmarker(): Promise<FaceLandmarkerType> {
 export function useMonitor(active: boolean, profileId: ProfileId, mode: "check" | "exam", onBreak: boolean, fullscreenArmed: boolean): MonitorState {
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
+  const [stream, setStream] = useState<MediaStream | null>(null);
   const engineRef = useRef<SignalEngine | null>(null);
   const modeRef = useRef(mode);
   const breakRef = useRef(onBreak);
@@ -249,6 +251,7 @@ export function useMonitor(active: boolean, profileId: ProfileId, mode: "check" 
           return;
         }
         streamRef.current = stream;
+        setStream(stream);
         const node = videoRef.current;
         if (node) {
           if (node.srcObject !== stream) node.srcObject = stream;
@@ -468,8 +471,9 @@ export function useMonitor(active: boolean, profileId: ProfileId, mode: "check" 
       void audio?.close();
       streamRef.current?.getTracks().forEach((track) => track.stop());
       streamRef.current = null;
+      setStream(null);
     };
   }, [active, boot]);
 
-  return { metrics, frame, events, attach, reset };
+  return { metrics, frame, events, attach, reset, stream };
 }

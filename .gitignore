@@ -8,3 +8,4 @@ release
 __pycache__
 backend/proctor.sqlite
 backend/.snapshot.key
+backend/recordings/

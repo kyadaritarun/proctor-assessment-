@@ -1,5 +1,6 @@
 import type { BulkDraftQuestion } from "./bulkQuestions";
 import { envString } from "./config";
+import { desktopBridge } from "./desktop";
 import type { ProfileId } from "./profiles";
 import type { ExamQuestion } from "./questions";
 
@@ -45,7 +46,14 @@ export interface AttemptRecord {
   deadlineAt: string;
   remainingMs: number;
   pausedByProctor?: boolean;
+  pausedByHeartbeat?: boolean;
   extraMs?: number;
+  liveFaceShot?: string | null;
+  liveRoomShot?: string | null;
+  liveScreenShot?: string | null;
+  liveAt?: string | null;
+  roomScanReady?: boolean;
+  screenChunkCount?: number;
   proctorMessage?: string | null;
   proctorMessageAt?: string | null;
   terminatedReason?: string | null;
@@ -89,6 +97,8 @@ export interface HealthStatus {
   ok: boolean;
   snapshotDays: number;
   requireInvite: boolean;
+  requireDesktop?: boolean;
+  requireIdCheck?: boolean;
   questionCount: number;
   totalQuestionCount?: number;
   questionsPerSitting?: number;
@@ -220,6 +230,7 @@ async function request<T>(
     ...init,
     headers: {
       "Content-Type": "application/json",
+      ...(desktopBridge() ? { "X-Proctor-Client": "desktop/app" } : {}),
       ...(!isCandidate && staffToken ? { Authorization: `Bearer ${staffToken}` } : {}),
       ...(isCandidate && candToken ? { "X-Candidate-Token": candToken } : {}),
       ...(init?.headers ?? {}),
@@ -428,6 +439,8 @@ export function createAttempt(body: {
   examTitle: string;
   durationMs: number;
   inviteCode?: string;
+  idCheckId?: string;
+  roomSessionId?: string;
 }): Promise<AttemptRecord> {
   return request("/api/attempts", { method: "POST", body: JSON.stringify(body) });
 }
@@ -442,6 +455,90 @@ export function getAttempt(attemptId: string, proctor = false): Promise<AttemptR
 
 export function heartbeatAttempt(attemptId: string): Promise<AttemptRecord> {
   return request(`/api/attempts/${attemptId}/heartbeat`, { method: "POST", candidate: true });
+}
+
+export function createIdCheck(body: { candidateName: string; inviteCode?: string; idShot: string }): Promise<{
+  id: string;
+  status: string;
+  documentType?: string;
+  message?: string;
+}> {
+  return request("/api/id-checks", { method: "POST", body: JSON.stringify(body) });
+}
+
+export function getIdCheck(checkId: string): Promise<{
+  id: string;
+  status: string;
+  candidateName: string;
+  documentType?: string | null;
+  message?: string | null;
+}> {
+  return request(`/api/id-checks/${checkId}`);
+}
+
+export interface IdCheckRecord {
+  id: string;
+  candidateName: string;
+  inviteCode: string | null;
+  status: string;
+  createdAt: string;
+  reviewedAt: string | null;
+  documentType?: string | null;
+  message?: string | null;
+  idShot: string | null;
+}
+
+export function listIdChecks(): Promise<IdCheckRecord[]> {
+  return request("/api/staff/id-checks");
+}
+
+export function reviewIdCheck(checkId: string, status: "approved" | "rejected"): Promise<{ id: string; status: string }> {
+  return request(`/api/staff/id-checks/${checkId}/review`, { method: "POST", body: JSON.stringify({ status }) });
+}
+
+export function createRoomSession(): Promise<{ id: string; token: string }> {
+  return request("/api/room-sessions", { method: "POST" });
+}
+
+export function getRoomSession(sessionId: string): Promise<{ id: string; live: boolean; shot: string | null }> {
+  return request(`/api/room-sessions/${sessionId}`);
+}
+
+export function postRoomFrame(sessionId: string, token: string, shot: string): Promise<{ ok: boolean }> {
+  return request(`/api/room-sessions/${sessionId}/frame`, {
+    method: "POST",
+    body: JSON.stringify({ shot }),
+    headers: { "X-Room-Token": token },
+  });
+}
+
+export function postLiveView(
+  attemptId: string,
+  body: { faceShot?: string; roomShot?: string; screenShot?: string },
+): Promise<AttemptRecord> {
+  return request(`/api/attempts/${attemptId}/live`, { method: "POST", body: JSON.stringify(body), candidate: true });
+}
+
+async function postBinary(path: string, blob: Blob): Promise<void> {
+  const candToken = candidateTokenValue();
+  const response = await fetch(apiUrl(path), {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/octet-stream",
+      ...(desktopBridge() ? { "X-Proctor-Client": "desktop/app" } : {}),
+      ...(candToken ? { "X-Candidate-Token": candToken } : {}),
+    },
+    body: blob,
+  });
+  if (!response.ok) throw new Error(await readErrorMessage(response));
+}
+
+export function postScreenChunk(attemptId: string, blob: Blob): Promise<void> {
+  return postBinary(`/api/attempts/${attemptId}/screen`, blob);
+}
+
+export function postRoomScan(attemptId: string, blob: Blob): Promise<void> {
+  return postBinary(`/api/attempts/${attemptId}/room-scan`, blob);
 }
 
 export function saveAnswers(attemptId: string, answers: Record<string, string>): Promise<AttemptRecord> {

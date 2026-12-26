@@ -6,7 +6,11 @@ import {
   createAttempt,
   getAttempt,
   heartbeatAttempt,
+  getRoomSession,
   postEvent,
+  postLiveView,
+  postRoomScan,
+  postScreenChunk,
   prepareSkill,
   saveAnswers,
   setCandidateToken,
@@ -19,6 +23,14 @@ import {
   type InviteVerifyOut,
 } from "./api";
 import { envNumber, envProfile } from "./config";
+import {
+  bindExamPageGuards,
+  blockedShortcutLabel,
+  devtoolsLikely,
+  enterBrowserExamLock,
+  leaveBrowserExamLock,
+  requestDisplayCount,
+} from "./browserLock";
 import { desktopBridge, type DesktopEnvironment } from "./desktop";
 import { isLookingAway } from "./engine";
 import { AdminPanel } from "./AdminPanel";
@@ -32,8 +44,12 @@ import { StaffGate } from "./StaffGate";
 import { EventSyncQueue, type QueuedEvent } from "./syncQueue";
 import { useMonitor } from "./useMonitor";
 import { VerifyStep, type VerifiedIdentity } from "./VerifyStep";
+import { IdCheckStep } from "./IdCheckStep";
+import { RoomCamera } from "./RoomCamera";
+import { RoomStep, type RoomReady } from "./RoomStep";
+import { openScreen, recordStream, snapVideo } from "./sessionMedia";
 
-type Phase = "start" | "check" | "rules" | "verify" | "exam" | "done";
+type Phase = "start" | "idcheck" | "check" | "rules" | "verify" | "room" | "exam" | "done";
 type IdentityState = "verified" | "mismatch" | "unverified";
 
 const ATTEMPT_KEY = "pa-attempt-id";
@@ -51,19 +67,6 @@ function snapVideoFrame(video: HTMLVideoElement | null): string | undefined {
   if (!ctx) return undefined;
   ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
   return canvas.toDataURL("image/jpeg", 0.68);
-}
-
-function blockedShortcutLabel(event: KeyboardEvent): string | null {
-  if (event.key === "F12") return "F12";
-  if (event.key === "PrintScreen") return "PrintScreen";
-  const key = event.key.toUpperCase();
-  if ((event.ctrlKey || event.metaKey) && event.shiftKey && (key === "I" || key === "J" || key === "C")) {
-    return `DevTools (${key})`;
-  }
-  if ((event.ctrlKey || event.metaKey) && (key === "U" || key === "S" || key === "P")) {
-    return `Browser shortcut (${key})`;
-  }
-  return null;
 }
 
 function screenIssue(): string | null {
@@ -110,6 +113,9 @@ export function App() {
       </StaffGate>
     );
   }
+  if (hash.startsWith("#/room")) {
+    return <RoomCamera />;
+  }
   return <CandidateRoom />;
 }
 
@@ -120,6 +126,14 @@ function CandidateRoom() {
   const [inviteInfo, setInviteInfo] = useState<InviteVerifyOut | null>(null);
   const [inviteError, setInviteError] = useState("");
   const [requireInvite, setRequireInvite] = useState(false);
+  const [requireDesktop, setRequireDesktop] = useState(false);
+  const [browserDisplays, setBrowserDisplays] = useState(1);
+  const [screenShareNonce, setScreenShareNonce] = useState(0);
+  const [requireIdCheck, setRequireIdCheck] = useState(true);
+  const [idCheckId, setIdCheckId] = useState("");
+  const [roomReady, setRoomReady] = useState<RoomReady | null>(null);
+  const [screenLost, setScreenLost] = useState(false);
+  const [roomLost, setRoomLost] = useState(false);
   const [questionCount, setQuestionCount] = useState(0);
   const [totalQuestionCount, setTotalQuestionCount] = useState(0);
   const [aiConfigured, setAiConfigured] = useState(false);
@@ -174,15 +188,21 @@ function CandidateRoom() {
   const screenFlaggedRef = useRef<string | null>(null);
   const lastBannerRef = useRef<string | null>(null);
   const lastAppFlagRef = useRef(0);
+  const lastDevtoolsFlagRef = useRef(0);
   const lastProctorMsgAtRef = useRef<string | null>(null);
   const pendingVerifyRef = useRef<VerifiedIdentity | undefined>(undefined);
   const offlineStreakRef = useRef(0);
   const syncQueueRef = useRef<EventSyncQueue | null>(null);
+  const screenStreamRef = useRef<MediaStream | null>(null);
+  const screenRecorderRef = useRef<MediaRecorder | null>(null);
+  const screenVideoRef = useRef<HTMLVideoElement | null>(null);
+  const roomSessionRef = useRef("");
+  const continueAfterIdRef = useRef(false);
 
   const desktop = useMemo(() => desktopBridge(), []);
   const profile = profileById(profileId);
-  const active = phase === "check" || phase === "rules" || phase === "verify" || phase === "exam";
-  const { metrics, frame, events, attach, reset } = useMonitor(
+  const active = phase === "check" || phase === "rules" || phase === "verify" || phase === "room" || phase === "exam";
+  const { metrics, frame, events, attach, reset, stream } = useMonitor(
     active,
     profile.id,
     phase === "exam" ? "exam" : "check",
@@ -235,6 +255,8 @@ function CandidateRoom() {
         setServerOk(true);
         setSnapshotDays(health.snapshotDays);
         setRequireInvite(Boolean(health.requireInvite));
+        setRequireDesktop(health.requireDesktop === true);
+        setRequireIdCheck(health.requireIdCheck !== false);
         setQuestionCount(health.questionCount ?? 0);
         setTotalQuestionCount(health.totalQuestionCount ?? health.questionCount ?? 0);
         setAiConfigured(Boolean(health.aiConfigured));
@@ -266,7 +288,7 @@ function CandidateRoom() {
           anchorRef.current = { perf: performance.now(), remaining: record.remainingMs };
           setRemaining(record.remainingMs);
           setDeskEvents(record.events ?? []);
-          setProctorPaused(Boolean(record.pausedByProctor));
+          setProctorPaused(Boolean(record.pausedByProctor) || Boolean(record.pausedByHeartbeat));
           setIdStatus("unverified");
           setPhase("exam");
           setRestored(true);
@@ -307,7 +329,7 @@ function CandidateRoom() {
           setPhase("done");
           return;
         }
-        setProctorPaused(Boolean(record.pausedByProctor));
+        setProctorPaused(Boolean(record.pausedByProctor) || Boolean(record.pausedByHeartbeat));
         if (record.proctorMessage && record.proctorMessageAt !== lastProctorMsgAtRef.current) {
           lastProctorMsgAtRef.current = record.proctorMessageAt ?? null;
           setNotice(`Proctor message: ${record.proctorMessage}`);
@@ -326,9 +348,74 @@ function CandidateRoom() {
     return () => window.clearInterval(id);
   }, [phase, attemptId]);
 
+  useEffect(() => {
+    if (phase !== "exam" || !attemptId || profile.id === "practice") return;
+    let stopped = false;
+    const video = document.createElement("video");
+    video.muted = true;
+    video.playsInline = true;
+    screenVideoRef.current = video;
+    const startShare = async () => {
+      const opened = screenStreamRef.current ?? (await openScreen());
+      if (stopped) {
+        if (screenStreamRef.current !== opened) {
+          opened.getTracks().forEach((track) => track.stop());
+        }
+        return;
+      }
+      screenStreamRef.current = opened;
+      video.srcObject = opened;
+      void video.play().catch(() => undefined);
+      setScreenLost(false);
+      opened.getVideoTracks()[0]?.addEventListener("ended", () => {
+        setScreenLost(true);
+        postDesk("screen_share_off", "flag", "Share the exam screen to continue.", "Screen sharing stopped.");
+      });
+      screenRecorderRef.current = recordStream(opened, 5000, (blob) => {
+        void postScreenChunk(attemptId, blob).catch(() => undefined);
+      });
+    };
+    void startShare().catch(() => {
+      setScreenLost(true);
+      postDesk("screen_share_off", "flag", "Share the exam screen to continue.", "Screen sharing was not started.");
+    });
+    const liveId = window.setInterval(() => {
+      const faceShot = snapVideo(examVideoRef.current);
+      const screenShot = snapVideo(screenVideoRef.current, 480, 270);
+      void postLiveView(attemptId, { faceShot, screenShot }).catch(() => undefined);
+      const sessionId = roomSessionRef.current;
+      if (sessionId) {
+        void getRoomSession(sessionId)
+          .then((session) => {
+            setRoomLost(!session.live);
+            if (session.shot) void postLiveView(attemptId, { roomShot: session.shot }).catch(() => undefined);
+          })
+          .catch(() => setRoomLost(true));
+      }
+    }, 2000);
+    return () => {
+      stopped = true;
+      window.clearInterval(liveId);
+      if (screenRecorderRef.current && screenRecorderRef.current.state !== "inactive") {
+        screenRecorderRef.current.stop();
+      }
+    };
+  }, [phase, attemptId, profile.id, postDesk, screenShareNonce]);
+
+  useEffect(() => {
+    if (phase === "exam") return;
+    screenStreamRef.current?.getTracks().forEach((track) => track.stop());
+    screenStreamRef.current = null;
+  }, [phase]);
+
   const faceHold = Boolean(frame?.banner?.startsWith("Face not in frame") || frame?.banner?.startsWith("Exam paused"));
-  const fullscreenLock = phase === "exam" && !desktop && fullscreenArmed && !isFullscreen && !onBreak;
-  const clockPaused = phase === "exam" && (Boolean(frame?.pause) || faceHold || proctorPaused || connectionLost) && !onBreak;
+  const fullscreenLock =
+    phase === "exam" &&
+    !desktop &&
+    !isFullscreen &&
+    !onBreak &&
+    (profile.id !== "practice" || fullscreenArmed);
+  const clockPaused = phase === "exam" && (Boolean(frame?.pause) || faceHold || proctorPaused || connectionLost || screenLost || roomLost) && !onBreak;
   const uiLocked = clockPaused || fullscreenLock;
 
   useEffect(() => {
@@ -395,14 +482,42 @@ function CandidateRoom() {
     document.addEventListener("paste", onPaste);
     document.addEventListener("contextmenu", onMenu);
     window.addEventListener("keydown", onKeyDown, true);
+    const unbindGuards = bindExamPageGuards((signal, message, detail) => {
+      postDesk(signal, "flag", message, `Question ${indexRef.current + 1}. ${detail}`);
+    });
     return () => {
       document.removeEventListener("copy", onCopy);
       document.removeEventListener("cut", onCut);
       document.removeEventListener("paste", onPaste);
       document.removeEventListener("contextmenu", onMenu);
       window.removeEventListener("keydown", onKeyDown, true);
+      unbindGuards();
     };
   }, [phase, postDesk]);
+
+  useEffect(() => {
+    if (phase !== "exam" || desktop) return;
+    void enterBrowserExamLock().then((armed) => {
+      setFullscreenArmed(armed || profile.id !== "practice");
+      setIsFullscreen(document.fullscreenElement !== null);
+    });
+    const onHide = () => {
+      if (document.visibilityState === "hidden") {
+        postDesk("left_exam", "flag", "Return to the exam to continue.", "The exam tab was hidden.");
+      }
+    };
+    document.addEventListener("visibilitychange", onHide);
+    const id = window.setInterval(() => {
+      if (!devtoolsLikely()) return;
+      if (Date.now() - lastDevtoolsFlagRef.current < 15_000) return;
+      lastDevtoolsFlagRef.current = Date.now();
+      postDesk("devtools_open", "flag", "Close developer tools to continue.", "The browser window size suggests developer tools are open.");
+    }, 8_000);
+    return () => {
+      document.removeEventListener("visibilitychange", onHide);
+      window.clearInterval(id);
+    };
+  }, [phase, desktop, profile.id, postDesk]);
 
   useEffect(() => {
     if (phase !== "exam") {
@@ -438,6 +553,11 @@ function CandidateRoom() {
     const env = await desktop.scanEnvironment().catch(() => null);
     if (env) setDesktopEnv(env);
   }, [desktop]);
+
+  useEffect(() => {
+    if (desktop || phase !== "check" || profile.id === "practice") return;
+    void requestDisplayCount().then(setBrowserDisplays);
+  }, [desktop, phase, profile.id]);
 
   useEffect(() => {
     if (!desktop || (phase !== "check" && phase !== "exam")) return;
@@ -544,7 +664,7 @@ function CandidateRoom() {
     }
     setPhase("done");
     if (desktop) void desktop.setExamLock(false).catch(() => undefined);
-    if (document.fullscreenElement) void document.exitFullscreen().catch(() => undefined);
+    else void leaveBrowserExamLock();
   }, [attemptId, answers, desktop]);
 
   useEffect(() => {
@@ -615,14 +735,8 @@ function CandidateRoom() {
   useEffect(() => {
     if (phase !== "exam" || submitted.current) return;
     if (!Number.isFinite(profile.maxStrikes) || integrity.strikes < profile.maxStrikes) return;
-    postDesk(
-      "exam_locked",
-      "flag",
-      "Violation limit reached. Closing exam.",
-      `Reached ${integrity.strikes} of ${profile.maxStrikes} allowed integrity flags.`,
-    );
-    void finish(`The exam closed automatically after reaching the limit of ${profile.maxStrikes} integrity flags.`);
-  }, [phase, integrity.strikes, profile.maxStrikes, postDesk, finish]);
+    setNotice("Flag limit reached. A reviewer will decide. The exam stays open.");
+  }, [phase, integrity.strikes, profile.maxStrikes]);
 
   async function applyInviteCode(rawCode?: string) {
     const code = (rawCode ?? inviteCode).trim().toUpperCase();
@@ -658,6 +772,15 @@ function CandidateRoom() {
       setInviteError("A valid invite code is required before continuing.");
       return;
     }
+    const realSitting = profile.id !== "practice";
+    if (realSitting && requireDesktop && !desktop) {
+      setInviteError("This centre currently requires the Windows app for a real sitting.");
+      return;
+    }
+    if (realSitting && requireIdCheck && !idCheckId) {
+      setPhase("idcheck");
+      return;
+    }
     const targetSkill = (inviteInfo?.skill ?? selectedSkill).trim();
     if (!targetSkill) {
       if (questionCount > 0) {
@@ -691,13 +814,26 @@ function CandidateRoom() {
     }
   }
 
-  async function beginExam(verified?: VerifiedIdentity) {
+  useEffect(() => {
+    if (phase !== "start" || !continueAfterIdRef.current || !idCheckId) return;
+    continueAfterIdRef.current = false;
+    void handleCheckInContinue();
+  }, [phase, idCheckId]);
+
+  async function beginExam(verified?: VerifiedIdentity, room?: RoomReady | null) {
     setStartError("");
     pendingVerifyRef.current = verified;
+    const sittingRoom = room ?? roomReady;
     const effectiveSkill = (inviteInfo?.skill ?? selectedSkill).trim();
-    const fsRequest = !desktop && document.documentElement.requestFullscreen
-      ? document.documentElement.requestFullscreen().catch(() => undefined)
-      : Promise.resolve();
+    if (profile.id !== "practice" && !screenStreamRef.current) {
+      try {
+        screenStreamRef.current = await openScreen();
+      } catch {
+        setStartError("Share this screen to start the sitting.");
+        return;
+      }
+    }
+    const fsRequest = !desktop ? enterBrowserExamLock() : Promise.resolve(true);
     try {
       const created = await createAttempt({
         candidateName: name.trim(),
@@ -706,11 +842,16 @@ function CandidateRoom() {
         examTitle: EXAM_TITLE,
         durationMs: profile.durationMs,
         inviteCode: inviteInfo?.code,
+        idCheckId: idCheckId || undefined,
+        roomSessionId: sittingRoom?.roomSessionId,
       });
       if (created.candidateToken) {
         setCandidateToken(created.candidateToken);
       }
       const loadedQuestions = await attemptQuestions(created.id);
+      if (sittingRoom?.roomScan) {
+        await postRoomScan(created.id, sittingRoom.roomScan).catch(() => undefined);
+      }
       syncQueueRef.current = new EventSyncQueue(created.id);
       if (verified?.result.matched) {
         const now = Date.now();
@@ -760,14 +901,17 @@ function CandidateRoom() {
       setReceipt(null);
       setNotice("");
       setRestored(false);
+      roomSessionRef.current = sittingRoom?.roomSessionId ?? "";
+      setScreenLost(false);
+      setRoomLost(profile.id !== "practice" && !sittingRoom);
       setPhase("exam");
       await Promise.race([
         fsRequest,
         new Promise<void>((resolve) => window.setTimeout(resolve, 600)),
       ]);
-      const armed = !desktop && document.fullscreenElement !== null;
+      const armed = !desktop && (document.fullscreenElement !== null || profile.id !== "practice");
       setFullscreenArmed(armed);
-      setIsFullscreen(Boolean(desktop) || armed);
+      setIsFullscreen(Boolean(desktop) || document.fullscreenElement !== null);
       if (desktop) {
         if (desktopEnv?.isPackaged) {
           await desktop.closeAllBackgroundApps().catch(() => undefined);
@@ -775,7 +919,9 @@ function CandidateRoom() {
         void desktop.setExamLock(true).catch(() => undefined);
       }
     } catch (error) {
-      if (document.fullscreenElement) void document.exitFullscreen().catch(() => undefined);
+      screenStreamRef.current?.getTracks().forEach((track) => track.stop());
+      screenStreamRef.current = null;
+      if (!desktop) void leaveBrowserExamLock();
       const msg =
         error instanceof Error && error.message
           ? error.message
@@ -878,6 +1024,11 @@ function CandidateRoom() {
     setLiveFace(null);
     setPhase("start");
     if (desktop) void desktop.setExamLock(false).catch(() => undefined);
+    else void leaveBrowserExamLock();
+    screenStreamRef.current?.getTracks().forEach((track) => track.stop());
+    screenStreamRef.current = null;
+    setScreenShareNonce(0);
+    setBrowserDisplays(1);
     reset();
   }
 
@@ -917,9 +1068,13 @@ function CandidateRoom() {
       ? "Exam paused by the live proctor. Please wait for the proctor to resume."
       : connectionLost
         ? "Connection lost — reconnecting to the session server..."
-        : frame?.banner ?? null;
+        : screenLost
+          ? "Share the exam screen to continue."
+          : roomLost
+            ? "Room camera is off. Keep the phone or second camera on."
+            : frame?.banner ?? null;
   const banner = phase === "exam" ? (clockPaused ? engineBanner : notice || engineBanner || screenWarning) : null;
-  const paused = Boolean(frame?.pause) || onBreak || proctorPaused || connectionLost;
+  const paused = Boolean(frame?.pause) || onBreak || proctorPaused || connectionLost || screenLost || roomLost;
 
   useEffect(() => {
     if (phase !== "exam" || onBreak) {
@@ -965,7 +1120,7 @@ function CandidateRoom() {
             <span>Trust {integrity.trustScore}%</span>
             <strong>
               Flags {integrity.strikes}
-              {Number.isFinite(profile.maxStrikes) ? `/${profile.maxStrikes}` : ""}
+              {Number.isFinite(profile.maxStrikes) ? ` · reviewer decides` : ""}
             </strong>
           </div>
           <div className="timer-box" role="timer" aria-live="polite" aria-atomic="true" aria-label={`${clockPaused ? "Paused" : "Time left"} ${formatMs(remaining)}`}>
@@ -984,15 +1139,42 @@ function CandidateRoom() {
             <div className="fs-lock" role="dialog" aria-modal="true" aria-label="Fullscreen required">
               <div className="fs-card">
                 <h2>Fullscreen required</h2>
-                <p>You exited fullscreen mode. Return to fullscreen to continue answering questions.</p>
+                <p>Stay in fullscreen to continue answering questions.</p>
                 <button
                   type="button"
                   className="primary"
                   onClick={() => {
-                    void document.documentElement.requestFullscreen().catch(() => undefined);
+                    void enterBrowserExamLock().then((armed) => {
+                      setFullscreenArmed(armed || profile.id !== "practice");
+                      setIsFullscreen(document.fullscreenElement !== null);
+                    });
                   }}
                 >
                   Re-enter fullscreen
+                </button>
+              </div>
+            </div>
+          ) : null}
+          {screenLost && profile.id !== "practice" ? (
+            <div className="fs-lock" role="dialog" aria-modal="true" aria-label="Screen share required">
+              <div className="fs-card">
+                <h2>Share the exam screen</h2>
+                <p>A real sitting records this screen. Share it to continue.</p>
+                <button
+                  type="button"
+                  className="primary"
+                  onClick={() => {
+                    void openScreen()
+                      .then((opened) => {
+                        screenStreamRef.current?.getTracks().forEach((track) => track.stop());
+                        screenStreamRef.current = opened;
+                        setScreenLost(false);
+                        setScreenShareNonce((value) => value + 1);
+                      })
+                      .catch(() => setScreenLost(true));
+                  }}
+                >
+                  Share screen
                 </button>
               </div>
             </div>
@@ -1097,7 +1279,7 @@ function CandidateRoom() {
                 <li>
                   <span>Screen</span>
                   <strong className={!screenWarning ? "pass" : "wait"}>
-                    {screenWarning ? "Check" : desktop ? "Kiosk Lock" : isFullscreen ? "Fullscreen" : "Active"}
+                    {screenWarning ? "Check" : desktop ? "Kiosk Lock" : isFullscreen ? "Fullscreen" : "Required"}
                   </strong>
                 </li>
               </ul>
@@ -1146,11 +1328,12 @@ function CandidateRoom() {
           </p>
         </header>
         <div className="steps">
-          <span className={phase === "start" ? "on" : undefined}>1 Check-in</span>
+          <span className={phase === "start" || phase === "idcheck" ? "on" : undefined}>1 Check-in</span>
           <span className={phase === "check" ? "on" : undefined}>2 Equipment</span>
           <span className={phase === "rules" ? "on" : undefined}>3 Rules</span>
           <span className={phase === "verify" ? "on" : undefined}>4 Identity</span>
-          <span>5 Exam</span>
+          <span className={phase === "room" ? "on" : undefined}>5 Room</span>
+          <span>6 Exam</span>
         </div>
         <div className="sheet-body">
           {phase === "start" ? (
@@ -1339,6 +1522,13 @@ function CandidateRoom() {
                   </div>
                 </div>
               ) : null}
+              {profile.id === "practice" ? (
+                <p className="quiet-note">Practice sitting. The camera and microphone stay on.</p>
+              ) : requireDesktop && !desktop ? (
+                <p className="quiet-note">This centre currently requires the Windows app for a real sitting.</p>
+              ) : (
+                <p className="quiet-note">A real sitting runs in this browser. Use one screen, stay in fullscreen, and share the exam screen.</p>
+              )}
               {inviteError ? <p className="error">{inviteError}</p> : null}
               {serverOk && questionCount === 0 && !selectedSkill.trim() && !aiJob ? (
                 <p className="quiet-note">
@@ -1364,6 +1554,36 @@ function CandidateRoom() {
                 >
                   {aiJob ? `Processing ${aiJob.skill}...` : "Continue"}
                 </button>
+                {!desktop ? (
+                  <button
+                    type="button"
+                    className="quiet"
+                    disabled={name.trim().length === 0 || serverOk !== true}
+                    onClick={() => {
+                      setProfileId("practice");
+                      setInviteError("");
+                    }}
+                  >
+                    Start practice
+                  </button>
+                ) : null}
+              </div>
+            </>
+          ) : null}
+
+          {phase === "idcheck" ? (
+            <>
+              <IdCheckStep
+                candidateName={name.trim()}
+                inviteCode={inviteInfo?.code}
+                onApproved={(checkId) => {
+                  setIdCheckId(checkId);
+                  continueAfterIdRef.current = true;
+                  setPhase("start");
+                }}
+              />
+              <div className="actions">
+                <button type="button" className="quiet" onClick={() => setPhase("start")}>Back</button>
               </div>
             </>
           ) : null}
@@ -1385,6 +1605,13 @@ function CandidateRoom() {
                   <Check label="Face in frame" value={metrics.faceCount > 0 ? "Seen" : "Not yet"} ok={metrics.faceCount > 0} />
                   <Check label="Lighting" value={metrics.lightingIssue ? "Adjust" : "Good"} ok={!metrics.lightingIssue} />
                   <Check label="Camera source" value={metrics.virtualCamera ? "Virtual" : "Physical"} ok={!metrics.virtualCamera} />
+                  {!desktop && profile.id !== "practice" ? (
+                    <Check
+                      label="Displays"
+                      value={browserDisplays <= 1 ? "Single" : `${browserDisplays} active`}
+                      ok={browserDisplays <= 1}
+                    />
+                  ) : null}
                   {desktopEnv ? (
                     <>
                       <Check
@@ -1453,7 +1680,8 @@ function CandidateRoom() {
                       Boolean(
                         desktopEnv?.isPackaged &&
                           (desktopEnv.prohibitedApps.length > 0 || desktopEnv.displayCount > 1 || desktopEnv.isVirtualMachine),
-                      )
+                      ) ||
+                      (!desktop && profile.id !== "practice" && browserDisplays > 1)
                     }
                     onClick={() => setPhase("rules")}
                   >
@@ -1470,9 +1698,12 @@ function CandidateRoom() {
               <ol className="agreement">
                 <li>The camera stays on, and the microphone listens for sound. It does not write down the words.</li>
                 <li>A still image is saved when identity verifies or a flag is raised, encrypted at rest, and deleted after {snapshotDays} days.</li>
-                <li>Leaving this window, closing the camera, phones/books in frame, copy, paste, shortcuts, and background apps are written into your log.</li>
+                <li>Leaving this window, closing the camera, phones/books in frame, copy, paste, shortcuts, and extra screens are written into your log.</li>
+                <li>Stay in fullscreen on one screen. Share the exam screen for the whole sitting.</li>
                 <li>The clock belongs to the server. Changing the time on this computer does not add time.</li>
                 <li>After you submit, you can read the log of what was recorded. The log does not change the marked score by itself.</li>
+                <li>A real sitting records the screen, keeps a live camera for the proctor, and needs a room scan plus a second room camera.</li>
+                <li>Flags are evidence. A person reviews them. Reaching the flag count does not close the exam by itself.</li>
               </ol>
               <label className="consent">
                 <input type="checkbox" checked={consent} onChange={(event) => setConsent(event.target.checked)} />
@@ -1484,6 +1715,20 @@ function CandidateRoom() {
                 </button>
                 <button type="button" className="quiet" onClick={() => setPhase("check")}>Back</button>
               </div>
+            </>
+          ) : null}
+
+          {phase === "room" ? (
+            <>
+              {startError ? <p className="error">{startError}</p> : null}
+              <RoomStep
+                faceStream={stream}
+                onBack={() => setPhase("verify")}
+                onReady={(ready) => {
+                  setRoomReady(ready);
+                  void beginExam(pendingVerifyRef.current, ready);
+                }}
+              />
             </>
           ) : null}
 
@@ -1514,7 +1759,11 @@ function CandidateRoom() {
                 onRefFace={setRefFace}
                 onLiveFace={setLiveFace}
                 onBack={() => setPhase("rules")}
-                onStart={(verified) => void beginExam(verified)}
+                onStart={(verified) => {
+                  if (profile.id === "practice") void beginExam(verified);
+                  else setPhase("room");
+                  pendingVerifyRef.current = verified;
+                }}
               />
             </>
           ) : null}
@@ -1605,7 +1854,7 @@ function Camera({
   const statusClass = cameraOff ? "rec off" : warning ? "rec warn" : "rec";
   return (
     <div className={dock ? "cam cam-dock" : "cam cam-booth"}>
-      <video ref={attach} autoPlay playsInline muted aria-label={guide} />
+      <video ref={attach} autoPlay playsInline muted disablePictureInPicture aria-label={guide} />
       <div className={warning ? "cam-guide warn" : "cam-guide"} aria-hidden="true" />
       {cameraOff || microphoneOff ? (
         <div className="cam-off">{cameraOff ? "Camera off" : "Microphone off"}</div>

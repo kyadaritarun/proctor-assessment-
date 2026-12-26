@@ -12,7 +12,7 @@ export interface IntegritySummary {
   strikes: number;
 }
 
-const CRITICAL_SIGNALS = new Set(["identity_mismatch", "second_face", "virtual_camera", "exam_locked", "background_app"]);
+const CRITICAL_SIGNALS = new Set(["identity_mismatch", "second_face", "virtual_camera", "exam_locked", "background_app", "devtools_open"]);
 const MAJOR_SIGNALS = new Set(["left_exam", "camera_off", "microphone_off", "fullscreen_exit"]);
 
 /** Computes a 0-100 integrity score, risk band, and strike count from un-dismissed events. */

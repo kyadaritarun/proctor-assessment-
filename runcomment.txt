@@ -11,6 +11,7 @@ npm run dev
 
 npx electron-builder --win
 
+
 # Stop and remove Ollama model (qwen2.5:7b) on VPS (187.77.188.152)
 
 ssh testuser@187.77.188.152

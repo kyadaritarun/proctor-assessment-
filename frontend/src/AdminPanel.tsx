@@ -27,8 +27,9 @@ import {
 import { BULK_CSV_TEMPLATE, COMMON_SKILLS, parseBulkQuestions } from "./bulkQuestions";
 import { PROFILES } from "./profiles";
 import { analyzeSkillInput, type SkillCatalogEntry } from "./skillMatch";
+import { IdCheckQueue } from "./IdCheckQueue";
 
-type AdminTab = "candidates" | "questions" | "invites" | "ai" | "audit";
+type AdminTab = "candidates" | "questions" | "invites" | "idchecks" | "ai" | "audit";
 type CandidateFilter = "all" | "submitted" | "active";
 type StudioMode = "single" | "bulk";
 
@@ -433,6 +434,15 @@ export function AdminPanel() {
               onClick={() => setTab("invites")}
             >
               Invites <span className="tab-count">{invites.length}</span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={tab === "idchecks"}
+              className={tab === "idchecks" ? "tab-btn active" : "tab-btn"}
+              onClick={() => setTab("idchecks")}
+            >
+              ID checks
             </button>
             <button
               type="button"
@@ -1580,6 +1590,8 @@ export function AdminPanel() {
             </section>
           </div>
         ) : null}
+
+        {tab === "idchecks" ? <IdCheckQueue /> : null}
 
         {tab === "audit" ? (
           <section className="panel-card">

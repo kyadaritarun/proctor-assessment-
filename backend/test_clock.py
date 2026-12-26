@@ -13,8 +13,14 @@ from fastapi.testclient import TestClient
 import ai_agent
 import app as backend_app
 
+backend_app.REQUIRE_DESKTOP = False
+backend_app.REQUIRE_ID_CHECK = False
+
 
 class ClockAndSecurityTests(unittest.TestCase):
+    def setUp(self) -> None:
+        backend_app._login_attempts.clear()
+
     def test_remaining_uses_the_server_start_and_extra_ms(self) -> None:
         started = datetime(2026, 12, 16, 10, 0, tzinfo=timezone.utc)
         now = started + timedelta(seconds=90)
@@ -1314,6 +1320,204 @@ class ClockAndSecurityTests(unittest.TestCase):
                     self.assertEqual(prep["skill"], "node.js")
             finally:
                 backend_app.AUTO_REPLENISH_AI = old_replenish
+                backend_app.DB_PATH = old_db
+                backend_app.FORCE_SQLITE = old_force
+
+
+    def test_real_sitting_opens_in_the_browser_after_approved_id(self) -> None:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            old_db = backend_app.DB_PATH
+            old_force = backend_app.FORCE_SQLITE
+            old_desktop = backend_app.REQUIRE_DESKTOP
+            old_id = backend_app.REQUIRE_ID_CHECK
+            old_analyze = backend_app.id_proof.analyze_id_proof
+            backend_app.DB_PATH = Path(tmp) / "gates.sqlite"
+            backend_app.FORCE_SQLITE = True
+            backend_app.REQUIRE_DESKTOP = False
+            backend_app.REQUIRE_ID_CHECK = True
+            try:
+                backend_app.init_db()
+                with TestClient(backend_app.app) as client:
+                    login = client.post("/api/auth/login", json={"password": backend_app.STAFF_PASSWORD, "portal": "admin"})
+                    headers = {"Authorization": f"Bearer {login.json()['token']}"}
+                    client.put("/api/admin/settings", headers=headers, json={"questionsPerSitting": 1})
+                    client.post(
+                        "/api/admin/questions/bulk",
+                        headers=headers,
+                        json={
+                            "skill": "Gates",
+                            "items": [
+                                {
+                                    "kind": "choice",
+                                    "prompt": "Gate question?",
+                                    "options": [{"id": "a", "label": "Yes"}, {"id": "b", "label": "No"}],
+                                    "answer": "a",
+                                },
+                                {
+                                    "kind": "choice",
+                                    "prompt": "Second gate question?",
+                                    "options": [{"id": "a", "label": "Yes"}, {"id": "b", "label": "No"}],
+                                    "answer": "a",
+                                },
+                            ],
+                        },
+                    )
+                    blocked = client.post(
+                        "/api/attempts",
+                        json={
+                            "candidateName": "Browser User",
+                            "profileId": "hiring",
+                            "skill": "Gates",
+                            "examTitle": "Gate",
+                            "durationMs": 1_200_000,
+                        },
+                    )
+                    self.assertEqual(blocked.status_code, 403)
+                    self.assertIn("PAN or Aadhaar", blocked.json()["detail"])
+
+                    practice = client.post(
+                        "/api/attempts",
+                        json={
+                            "candidateName": "Practice User",
+                            "profileId": "practice",
+                            "skill": "Gates",
+                            "examTitle": "Practice",
+                            "durationMs": 600_000,
+                        },
+                    )
+                    self.assertEqual(practice.status_code, 200)
+
+                    shot = "data:image/jpeg;base64,/9j/4AAQSkZJRg=="
+                    backend_app.id_proof.analyze_id_proof = lambda _shot, _overrides=None: {
+                        "ok": False,
+                        "documentType": "other",
+                        "message": "This does not look like a PAN or Aadhaar card. Upload a clear photo of the card.",
+                    }
+                    rejected = client.post(
+                        "/api/id-checks",
+                        json={"candidateName": "Browser User", "idShot": shot},
+                    )
+                    self.assertEqual(rejected.status_code, 200)
+                    self.assertEqual(rejected.json()["status"], "rejected")
+                    blocked_rejected = client.post(
+                        "/api/attempts",
+                        json={
+                            "candidateName": "Browser User",
+                            "profileId": "hiring",
+                            "skill": "Gates",
+                            "examTitle": "Gate",
+                            "durationMs": 1_200_000,
+                            "idCheckId": rejected.json()["id"],
+                        },
+                    )
+                    self.assertEqual(blocked_rejected.status_code, 403)
+
+                    backend_app.id_proof.analyze_id_proof = lambda _shot, _overrides=None: {
+                        "ok": True,
+                        "documentType": "pan",
+                        "message": "PAN card accepted.",
+                    }
+                    created_id = client.post(
+                        "/api/id-checks",
+                        json={"candidateName": "Browser User", "idShot": shot},
+                    )
+                    self.assertEqual(created_id.status_code, 200)
+                    self.assertEqual(created_id.json()["status"], "approved")
+                    check_id = created_id.json()["id"]
+                    opened = client.post(
+                        "/api/attempts",
+                        json={
+                            "candidateName": "Browser User",
+                            "profileId": "hiring",
+                            "skill": "Gates",
+                            "examTitle": "Gate",
+                            "durationMs": 1_200_000,
+                            "idCheckId": check_id,
+                        },
+                    )
+                    self.assertEqual(opened.status_code, 200)
+
+                    backend_app.REQUIRE_DESKTOP = True
+                    desktop_blocked = client.post(
+                        "/api/attempts",
+                        json={
+                            "candidateName": "Browser User",
+                            "profileId": "hiring",
+                            "skill": "Gates",
+                            "examTitle": "Gate",
+                            "durationMs": 1_200_000,
+                            "idCheckId": check_id,
+                        },
+                    )
+                    self.assertEqual(desktop_blocked.status_code, 403)
+                    self.assertIn("Windows app", desktop_blocked.json()["detail"])
+            finally:
+                backend_app.id_proof.analyze_id_proof = old_analyze
+                backend_app.REQUIRE_DESKTOP = old_desktop
+                backend_app.REQUIRE_ID_CHECK = old_id
+                backend_app.DB_PATH = old_db
+                backend_app.FORCE_SQLITE = old_force
+
+    def test_missed_heartbeat_pauses_the_server_clock(self) -> None:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            old_db = backend_app.DB_PATH
+            old_force = backend_app.FORCE_SQLITE
+            old_stale = backend_app.HEARTBEAT_STALE_SEC
+            backend_app.DB_PATH = Path(tmp) / "heartbeat.sqlite"
+            backend_app.FORCE_SQLITE = True
+            backend_app.HEARTBEAT_STALE_SEC = 1
+            try:
+                backend_app.init_db()
+                with TestClient(backend_app.app) as client:
+                    login = client.post("/api/auth/login", json={"password": backend_app.STAFF_PASSWORD, "portal": "admin"})
+                    headers = {"Authorization": f"Bearer {login.json()['token']}"}
+                    client.post(
+                        "/api/admin/questions/bulk",
+                        headers=headers,
+                        json={
+                            "skill": "Pulse",
+                            "items": [
+                                {
+                                    "kind": "choice",
+                                    "prompt": "Pulse question?",
+                                    "options": [{"id": "a", "label": "Yes"}, {"id": "b", "label": "No"}],
+                                    "answer": "a",
+                                }
+                            ],
+                        },
+                    )
+                    created = client.post(
+                        "/api/attempts",
+                        json={
+                            "candidateName": "Pulse User",
+                            "profileId": "practice",
+                            "skill": "Pulse",
+                            "examTitle": "Pulse",
+                            "durationMs": 600_000,
+                        },
+                    )
+                    self.assertEqual(created.status_code, 200)
+                    attempt_id = created.json()["id"]
+                    token = created.json()["candidateToken"]
+                    conn = backend_app.connect()
+                    old = (backend_app.now_utc() - timedelta(seconds=5)).isoformat()
+                    conn.execute("UPDATE attempts SET last_heartbeat_at = ? WHERE id = ?", (old, attempt_id))
+                    conn.commit()
+                    conn.close()
+                    seen = client.get(f"/api/attempts/{attempt_id}", headers={"X-Candidate-Token": token})
+                    self.assertEqual(seen.status_code, 200)
+                    self.assertTrue(seen.json()["pausedByHeartbeat"])
+                    blocked = client.put(
+                        f"/api/attempts/{attempt_id}/answers",
+                        headers={"X-Candidate-Token": token},
+                        json={"answers": {}},
+                    )
+                    self.assertEqual(blocked.status_code, 409)
+                    resumed = client.post(f"/api/attempts/{attempt_id}/heartbeat", headers={"X-Candidate-Token": token})
+                    self.assertEqual(resumed.status_code, 200)
+                    self.assertFalse(resumed.json()["pausedByHeartbeat"])
+            finally:
+                backend_app.HEARTBEAT_STALE_SEC = old_stale
                 backend_app.DB_PATH = old_db
                 backend_app.FORCE_SQLITE = old_force
 

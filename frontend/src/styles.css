@@ -178,6 +178,15 @@ input[type="text"], input[type="password"], input[type="search"], select, textar
   background: #eef2f6;
 }
 
+html.exam-browser-lock .exam-shell,
+html.exam-browser-lock .exam-shell * {
+  user-select: none;
+}
+
+html.exam-browser-lock .exam-shell textarea {
+  user-select: text;
+}
+
 .exam-bar {
   min-height: 58px;
   display: flex;
@@ -226,6 +235,29 @@ input[type="text"], input[type="password"], input[type="search"], select, textar
 }
 
 .live-col { padding: 16px 16px 16px 0; }
+
+.room-phone-video,
+.id-check-card img,
+.verify-img {
+  width: 100%;
+  max-width: 420px;
+  background: #0e2744;
+  border-radius: 8px;
+}
+
+.id-check-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+  gap: 12px;
+}
+
+.id-check-card {
+  display: grid;
+  gap: 8px;
+  padding: 12px;
+  border: 1px solid #d5dee8;
+  border-radius: 8px;
+}
 
 .exam-body.locked { opacity: 0.55; }
 

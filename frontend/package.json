@@ -13,7 +13,8 @@
     "preview": "vite preview",
     "preview:dev": "vite preview --mode dev",
     "electron:dev": "electron .",
-    "electron:build": "npm run build && electron-builder --win"
+    "electron:build": "npm run build && electron-builder --win",
+    "electron:build:signed": "npm run build && electron-builder --win -c.forceCodeSigning=true"
   },
   "build": {
     "appId": "com.proctor.assessment",
@@ -30,7 +31,8 @@
       "target": [
         "nsis"
       ],
-      "signAndEditExecutable": false
+      "signAndEditExecutable": true,
+      "verifyUpdateCodeSignature": false
     },
     "nsis": {
       "oneClick": false,

@@ -765,6 +765,49 @@ export function ProctorConsole() {
 
                 <div className="gallery-box">
                   <div className="gallery-head">
+                    <h3>Live view</h3>
+                    <span className="quiet-note">{selected.liveAt ? "Updating" : "Waiting for camera"}</span>
+                  </div>
+                  <div className="id-pair">
+                    <figure className="id-slot">
+                      <figcaption>Face camera</figcaption>
+                      <div className="shot-frame compact">
+                        {selected.liveFaceShot ? (
+                          <img className="inspector-shot" src={selected.liveFaceShot} alt={`Live face of ${selected.candidateName}`} />
+                        ) : (
+                          <div className="shot-empty">No live face yet</div>
+                        )}
+                      </div>
+                    </figure>
+                    <figure className="id-slot">
+                      <figcaption>Room camera</figcaption>
+                      <div className="shot-frame compact">
+                        {selected.liveRoomShot ? (
+                          <img className="inspector-shot" src={selected.liveRoomShot} alt={`Live room of ${selected.candidateName}`} />
+                        ) : (
+                          <div className="shot-empty">No room camera yet</div>
+                        )}
+                      </div>
+                    </figure>
+                    <figure className="id-slot">
+                      <figcaption>Screen</figcaption>
+                      <div className="shot-frame compact">
+                        {selected.liveScreenShot ? (
+                          <img className="inspector-shot" src={selected.liveScreenShot} alt={`Live screen of ${selected.candidateName}`} />
+                        ) : (
+                          <div className="shot-empty">No screen share yet</div>
+                        )}
+                      </div>
+                    </figure>
+                  </div>
+                  <p className="quiet-note">
+                    Room scan {selected.roomScanReady ? "saved" : "not saved"}. Screen recording chunks: {selected.screenChunkCount ?? 0}.
+                    {selected.pausedByHeartbeat ? " Server paused this sitting because the heartbeat stopped." : ""}
+                  </p>
+                </div>
+
+                <div className="gallery-box">
+                  <div className="gallery-head">
                     <h3>Identity photos (Uploaded vs Live)</h3>
                     <span className="quiet-note">{photoEvents.length} total captured</span>
                   </div>
