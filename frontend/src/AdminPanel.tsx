@@ -12,6 +12,7 @@ import {
   listInvites,
   listStaffQuestions,
   releaseAssignedQuestions,
+  revokeInvite,
   saveQuestion,
   setStaffToken,
   subscribeSkillJob,
@@ -25,13 +26,46 @@ import {
   type StaffQuestion,
 } from "./api";
 import { BULK_CSV_TEMPLATE, COMMON_SKILLS, parseBulkQuestions } from "./bulkQuestions";
+import { DashboardLayout, type DashboardKpi, type DashboardNavItem } from "./DashboardLayout";
+import { IdCheckQueue } from "./IdCheckQueue";
 import { PROFILES } from "./profiles";
 import { analyzeSkillInput, type SkillCatalogEntry } from "./skillMatch";
-import { IdCheckQueue } from "./IdCheckQueue";
+import { pillClass, UI, type PillTone } from "./ui";
 
-type AdminTab = "candidates" | "questions" | "invites" | "idchecks" | "ai" | "audit";
+type AdminTab = "candidates" | "questions" | "invites" | "idchecks" | "ai-generate" | "ai-keys" | "audit";
 type CandidateFilter = "all" | "submitted" | "active";
 type StudioMode = "single" | "bulk";
+
+const ADMIN_SECTION_META: Record<AdminTab, { title: string; subtitle: string }> = {
+  candidates: {
+    title: "Candidates & Attendance",
+    subtitle: "Monitor assessment sittings and attendance. Checked answers & grades stay exclusively in Proctor Console.",
+  },
+  questions: {
+    title: "Question Studio & Skills",
+    subtitle: "Manage skill-based question banks, bulk CSV/JSON imports, and single-item authoring.",
+  },
+  invites: {
+    title: "Invites & Signed Links",
+    subtitle: "Issue HMAC-signed one-time candidate URLs, pre-register ID photos, or revoke links anytime.",
+  },
+  idchecks: {
+    title: "ID Verification Queue",
+    subtitle: "Review automated PAN and Aadhaar document checks uploaded during candidate check-in.",
+  },
+  "ai-generate": {
+    title: "AI Generate & Jobs",
+    subtitle: "Generate Q&As for any skill on demand and track complete background generation logs.",
+  },
+  "ai-keys": {
+    title: "AI Keys & Providers",
+    subtitle: "Configure Antigravity, Ollama, Groq, OpenAI, Gemini, or custom endpoints and default batch counts.",
+  },
+  audit: {
+    title: "Audit Log",
+    subtitle: "Immutable trail of staff sign-ins, question edits, signed invite generation, and proctor actions.",
+  },
+};
 
 function when(iso: string): string {
   const date = new Date(iso);
@@ -46,11 +80,17 @@ function initials(name: string): string {
   return `${parts[0][0]}${parts[parts.length - 1][0]}`.toUpperCase();
 }
 
-function candidateBadgeClass(status: string): string {
-  if (status === "Submitted") return "status-pill done";
-  if (status === "Time expired") return "status-pill warn";
-  if (status === "Terminated") return "status-pill danger";
-  return "status-pill live";
+function candidateBadgeTone(status: string): PillTone {
+  if (status === "Submitted") return "done";
+  if (status === "Time expired") return "warn";
+  if (status === "Terminated") return "danger";
+  return "live";
+}
+
+function secureInviteLink(inv: InviteRecord): string {
+  if (inv.inviteUrl) return inv.inviteUrl;
+  const tok = inv.inviteToken || inv.code;
+  return `${window.location.origin}${window.location.pathname}?invite=${encodeURIComponent(tok)}`;
 }
 
 async function resizePhotoFile(file: File): Promise<string> {
@@ -111,8 +151,47 @@ function downloadTemplateCsv(): void {
   URL.revokeObjectURL(url);
 }
 
+const ADMIN_TAB_KEY = "pa-admin-tab";
+const VALID_ADMIN_TABS: AdminTab[] = [
+  "candidates",
+  "questions",
+  "invites",
+  "idchecks",
+  "ai-generate",
+  "ai-keys",
+  "audit",
+];
+
+function readInitialAdminTab(): AdminTab {
+  try {
+    const hash = window.location.hash;
+    const qIdx = hash.indexOf("?");
+    if (qIdx >= 0) {
+      const raw = new URLSearchParams(hash.slice(qIdx)).get("tab") as AdminTab | null;
+      if (raw && VALID_ADMIN_TABS.includes(raw)) return raw;
+    }
+    const stored = sessionStorage.getItem(ADMIN_TAB_KEY) as AdminTab | null;
+    if (stored && VALID_ADMIN_TABS.includes(stored)) return stored;
+  } catch {
+    // Ignore invalid storage/hash state.
+  }
+  return "candidates";
+}
+
 export function AdminPanel() {
-  const [tab, setTab] = useState<AdminTab>("candidates");
+  const [tab, setTab] = useState<AdminTab>(readInitialAdminTab);
+
+  useEffect(() => {
+    try {
+      sessionStorage.setItem(ADMIN_TAB_KEY, tab);
+      const nextHash = `#/admin?tab=${encodeURIComponent(tab)}`;
+      if (window.location.hash.startsWith("#/admin") && window.location.hash !== nextHash) {
+        window.history.replaceState(null, "", `${window.location.pathname}${window.location.search}${nextHash}`);
+      }
+    } catch {
+      // Ignore storage/history failures.
+    }
+  }, [tab]);
   const [summary, setSummary] = useState<AdminSummary | null>(null);
   const [error, setError] = useState("");
   const [query, setQuery] = useState("");
@@ -163,7 +242,8 @@ export function AdminPanel() {
 
   useEffect(() => {
     let stopped = false;
-    const pull = () => {
+    const pull = (force = false) => {
+      if (stopped || (!force && (document.hidden || tab !== "candidates"))) return;
       adminSummary()
         .then((next) => {
           if (stopped) return;
@@ -174,33 +254,52 @@ export function AdminPanel() {
           if (!stopped) setError("The session server is not running, or the staff sign-in expired.");
         });
     };
-    pull();
-    const id = window.setInterval(pull, 2000);
+    const onVis = () => {
+      if (!document.hidden && tab === "candidates") pull(true);
+    };
+    pull(true);
+    const id = window.setInterval(() => pull(), 5000);
+    document.addEventListener("visibilitychange", onVis);
     return () => {
       stopped = true;
       window.clearInterval(id);
+      document.removeEventListener("visibilitychange", onVis);
+    };
+  }, [tab]);
+
+  useEffect(() => {
+    let cancelled = false;
+    const hydrate = () => {
+      if (cancelled) return;
+      listStaffQuestions().then((rows) => { if (!cancelled) setQuestions(rows); }).catch(() => undefined);
+      listInvites().then((rows) => { if (!cancelled) setInvites(rows); }).catch(() => undefined);
+      listAuditLogs().then((rows) => { if (!cancelled) setAuditLogs(rows); }).catch(() => undefined);
+      getAdminSettings().then((cfg) => { if (!cancelled) setQuestionsPerSitting(cfg.questionsPerSitting); }).catch(() => undefined);
+      getAiSettings()
+        .then((cfg) => {
+          if (cancelled) return;
+          setAiSettings(cfg);
+          setAiProvider(cfg.preferredProvider);
+          setAiDefaultCount(cfg.defaultCount);
+          setAiGenCount(cfg.defaultCount);
+        })
+        .catch(() => undefined);
+    };
+    const timer = window.setTimeout(hydrate, 350);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
     };
   }, []);
 
   useEffect(() => {
-    listStaffQuestions().then(setQuestions).catch(() => undefined);
-    listInvites().then(setInvites).catch(() => undefined);
-    listAuditLogs().then(setAuditLogs).catch(() => undefined);
-    getAdminSettings().then((cfg) => setQuestionsPerSitting(cfg.questionsPerSitting)).catch(() => undefined);
-    getAiSettings()
-      .then((cfg) => {
-        setAiSettings(cfg);
-        setAiProvider(cfg.preferredProvider);
-        setAiDefaultCount(cfg.defaultCount);
-        setAiGenCount(cfg.defaultCount);
-      })
-      .catch(() => undefined);
-  }, []);
-
-  useEffect(() => {
+    if (tab === "questions") {
+      listStaffQuestions().then(setQuestions).catch(() => undefined);
+      getAdminSettings().then((cfg) => setQuestionsPerSitting(cfg.questionsPerSitting)).catch(() => undefined);
+    }
     if (tab === "invites") listInvites().then(setInvites).catch(() => undefined);
     if (tab === "audit") listAuditLogs().then(setAuditLogs).catch(() => undefined);
-    if (tab === "ai") {
+    if (tab === "ai-generate" || tab === "ai-keys") {
       getAiSettings()
         .then((cfg) => {
           setAiSettings(cfg);
@@ -358,1160 +457,323 @@ export function AdminPanel() {
     setStudioMode("bulk");
   }
 
+  const configuredAiCount = aiSettings?.providers.filter((p) => p.configured).length ?? 0;
+
+  const navItems: DashboardNavItem[] = [
+    {
+      id: "candidates",
+      label: "Candidates",
+      description: "Attendance & sittings",
+      badge: candidates.length,
+      icon: "users",
+    },
+    {
+      id: "questions",
+      label: "Question Studio",
+      description: "Skill banks & bulk upload",
+      badge: questions.length,
+      icon: "book",
+    },
+    {
+      id: "invites",
+      label: "Invites & Links",
+      description: "Signed one-time URLs",
+      badge: invites.length,
+      icon: "link",
+    },
+    {
+      id: "idchecks",
+      label: "ID checks",
+      description: "PAN & Aadhaar review",
+      badge: "Auto",
+      icon: "id",
+    },
+    {
+      id: "ai-generate",
+      label: "AI Generate & Jobs",
+      description: "Generate Q&As & job history",
+      badge: aiSettings?.recentJobs?.length ?? 0,
+      badgeTone: aiSettings?.anyConfigured ? "accent" : "neutral",
+      icon: "spark",
+    },
+    {
+      id: "ai-keys",
+      label: "AI Keys & Providers",
+      description: "API keys, Ollama & models",
+      badge: configuredAiCount,
+      badgeTone: configuredAiCount > 0 ? "accent" : "neutral",
+      icon: "activity",
+    },
+    {
+      id: "audit",
+      label: "Audit Log",
+      description: "Immutable activity feed",
+      badge: auditLogs.length,
+      icon: "shield",
+    },
+  ];
+
+  const kpis: DashboardKpi[] = [
+    {
+      label: "Total candidates",
+      value: users,
+      sub: "Unique test takers",
+      icon: "users",
+    },
+    {
+      label: "Completed",
+      value: submitted,
+      sub: users > 0 ? `${Math.round((submitted / users) * 100)}% completion rate` : "No completions yet",
+      tone: "ok",
+      icon: "check",
+    },
+    {
+      label: "In progress",
+      value: inProgress,
+      sub: "Active exam sittings",
+      tone: inProgress > 0 ? "warn" : "default",
+      icon: "activity",
+    },
+    {
+      label: "Total sittings",
+      value: sittings,
+      sub: summary ? `${summary.submittedSittings} closed sittings` : "Loading summary",
+      icon: "shield",
+    },
+  ];
+
+  const sectionMeta = ADMIN_SECTION_META[tab];
+
   return (
-    <div className="console">
-      <header className="staff-bar">
-        <div className="staff-brand">
-          <p className="mark">Proctor Assessment</p>
-          <div className="staff-title-row">
-            <h1>Admin panel</h1>
-            <span className="live-dot" title="Auto-refreshing every 2 seconds">Synced</span>
-          </div>
-        </div>
-        <nav className="staff-nav" aria-label="Staff navigation">
-          <a className="nav-pill" href="#/proctor">Proctor console</a>
-          <a className="nav-pill active" href="#/admin">Admin panel</a>
-          <a className="nav-pill" href="#/">Candidate portal</a>
-          <button type="button" className="nav-pill ghost" onClick={() => setStaffToken("", "admin")}>
-            Sign out
-          </button>
-        </nav>
-      </header>
+    <DashboardLayout
+      portal="admin"
+      workspaceLabel="Admin console"
+      liveText="Synced"
+      liveTitle="Auto-refreshing every 2 seconds"
+      pageTitle={sectionMeta.title}
+      pageSubtitle={sectionMeta.subtitle}
+      navItems={navItems}
+      activeNav={tab}
+      onSelectNav={(id) => setTab(id as AdminTab)}
+      kpis={tab === "candidates" ? kpis : undefined}
+      error={error}
+      onSignOut={() => setStaffToken("", "admin")}
+      topActions={
+        <button
+          type="button"
+          className={UI.btnSecondary}
+          onClick={() => void downloadCsv("/api/admin/events.csv", "events.csv", "admin")}
+        >
+          Export Events CSV
+        </button>
+      }
+    >
+      {tab === "candidates" ? (
+        <section className={UI.card}>
+          <header className={UI.cardHead}>
+            <div>
+              <h2 className={UI.cardTitle}>Candidate attendance</h2>
+              <p className={UI.cardSub}>
+                Sitting status only — checked scores and answer sheets are visible exclusively in Proctor Console.
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-2.5">
+              <input
+                type="search"
+                placeholder="Search candidate name..."
+                aria-label="Search by candidate"
+                className="h-9 w-56 rounded-lg border border-slate-300 bg-white px-3 text-sm text-slate-900 placeholder:text-slate-400 focus:border-blue-600 focus:outline-none focus:ring-3 focus:ring-blue-600/15"
+                value={query}
+                onChange={(event) => setQuery(event.target.value)}
+              />
+              <div className="inline-flex gap-0.5 rounded-lg bg-slate-100 p-1" role="group" aria-label="Filter candidates">
+                {(
+                  [
+                    ["all", "All"],
+                    ["submitted", "Completed"],
+                    ["active", "In progress"],
+                  ] as const
+                ).map(([key, label]) => (
+                  <button
+                    key={key}
+                    type="button"
+                    onClick={() => setFilter(key)}
+                    className={`rounded-md px-2.5 py-1 text-xs font-semibold transition ${
+                      filter === key
+                        ? "bg-white text-[#0e2744] shadow-2xs"
+                        : "text-slate-600 hover:text-slate-900"
+                    }`}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+            </div>
+          </header>
 
-      <main className="staff-main">
-        {error ? <p className="error">{error}</p> : null}
-
-        <section className="kpi-grid" aria-label="Assessment metrics">
-          <div className="kpi-card">
-            <span className="kpi-label">Total candidates</span>
-            <strong className="kpi-value">{users}</strong>
-            <span className="kpi-sub">Unique test takers</span>
-          </div>
-          <div className="kpi-card accent-ok">
-            <span className="kpi-label">Completed</span>
-            <strong className="kpi-value">{submitted}</strong>
-            <span className="kpi-sub">
-              {users > 0 ? `${Math.round((submitted / users) * 100)}% completion rate` : "No completions yet"}
-            </span>
-          </div>
-          <div className={`kpi-card${inProgress > 0 ? " accent-warn" : ""}`}>
-            <span className="kpi-label">In progress</span>
-            <strong className="kpi-value">{inProgress}</strong>
-            <span className="kpi-sub">Active exam sittings</span>
-          </div>
-          <div className="kpi-card">
-            <span className="kpi-label">Total sittings</span>
-            <strong className="kpi-value">{sittings}</strong>
-            <span className="kpi-sub">{summary ? `${summary.submittedSittings} closed sittings` : "Loading summary"}</span>
+          <div className="overflow-x-auto">
+            <table className="w-full border-collapse">
+              <thead>
+                <tr>
+                  <th className={UI.th}>Candidate</th>
+                  <th className={UI.th}>Sittings</th>
+                  <th className={UI.th}>Completed</th>
+                  <th className={UI.th}>Latest status</th>
+                  <th className={UI.th}>Last activity</th>
+                </tr>
+              </thead>
+              <tbody>
+                {candidates.map((candidate) => (
+                  <tr key={candidate.name} className="hover:bg-slate-50 transition">
+                    <td className={UI.td}>
+                      <div className="flex items-center gap-2.5">
+                        <span
+                          aria-hidden="true"
+                          className="grid h-8 w-8 flex-none place-items-center rounded-full bg-[#0e2744] text-xs font-bold text-slate-50"
+                        >
+                          {initials(candidate.name)}
+                        </span>
+                        <div>
+                          <strong className="block font-semibold text-[#0e2744]">{candidate.name}</strong>
+                          <span className="text-xs text-slate-500">{candidate.lastExam}</span>
+                        </div>
+                      </div>
+                    </td>
+                    <td className={UI.td}>{candidate.sittings}</td>
+                    <td className={UI.td}>{candidate.submitted}</td>
+                    <td className={UI.td}>
+                      <span className={pillClass(candidateBadgeTone(candidate.lastStatus))}>
+                        {candidate.lastStatus}
+                      </span>
+                    </td>
+                    <td className={`${UI.td} text-xs text-slate-500 whitespace-nowrap`}>
+                      {when(candidate.lastStartedAt)}
+                    </td>
+                  </tr>
+                ))}
+                {candidates.length === 0 ? (
+                  <tr>
+                    <td colSpan={5} className="px-4 py-10 text-center text-sm text-slate-500">
+                      {users === 0 ? "No candidates have sat an assessment yet." : "No candidates match your search or filter."}
+                    </td>
+                  </tr>
+                ) : null}
+              </tbody>
+            </table>
           </div>
         </section>
+      ) : null}
 
-        <div className="admin-tabbar">
-          <div className="tab-strip" role="tablist" aria-label="Admin sections">
-            <button
-              type="button"
-              role="tab"
-              aria-selected={tab === "candidates"}
-              className={tab === "candidates" ? "tab-btn active" : "tab-btn"}
-              onClick={() => setTab("candidates")}
-            >
-              Candidates <span className="tab-count">{candidates.length}</span>
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={tab === "questions"}
-              className={tab === "questions" ? "tab-btn active" : "tab-btn"}
-              onClick={() => setTab("questions")}
-            >
-              Question Studio <span className="tab-count">{questions.length}</span>
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={tab === "invites"}
-              className={tab === "invites" ? "tab-btn active" : "tab-btn"}
-              onClick={() => setTab("invites")}
-            >
-              Invites <span className="tab-count">{invites.length}</span>
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={tab === "idchecks"}
-              className={tab === "idchecks" ? "tab-btn active" : "tab-btn"}
-              onClick={() => setTab("idchecks")}
-            >
-              ID checks
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={tab === "ai"}
-              className={tab === "ai" ? "tab-btn active" : "tab-btn"}
-              onClick={() => setTab("ai")}
-            >
-              AI Agent{" "}
-              <span className="tab-count">
-                {aiSettings?.providers.filter((p) => p.configured).length ?? 0}
-              </span>
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={tab === "audit"}
-              className={tab === "audit" ? "tab-btn active" : "tab-btn"}
-              onClick={() => setTab("audit")}
-            >
-              Audit Log <span className="tab-count">{auditLogs.length}</span>
-            </button>
-          </div>
-          <div className="export-actions">
-            <button
-              type="button"
-              className="quiet"
-              onClick={() => void downloadCsv("/api/admin/events.csv", "events.csv", "admin")}
-            >
-              Export Events CSV
-            </button>
-          </div>
-        </div>
-
-        {tab === "candidates" ? (
-          <section className="panel-card">
-            <header className="panel-head">
+      {tab === "questions" ? (
+        <div className="grid gap-5">
+          <section className="rounded-xl border border-slate-200 bg-white shadow-xs">
+            <header className={UI.cardHead}>
               <div>
-                <h2>Candidate attendance</h2>
-                <p className="quiet-note">Sitting status only — checked scores and answer sheets are visible exclusively in Proctor Console.</p>
+                <h2 className={UI.cardTitle}>1. Choose skill</h2>
+                <p className={UI.cardSub}>
+                  Pick a skill to filter the Question Bank, bulk upload Q&amp;As, or create a new question.
+                </p>
               </div>
-              <div className="toolbar-controls">
+              <div className="flex flex-wrap items-center gap-2">
                 <input
-                  type="search"
-                  className="search-input"
-                  placeholder="Search candidate name..."
-                  aria-label="Search by candidate"
-                  value={query}
-                  onChange={(event) => setQuery(event.target.value)}
+                  type="text"
+                  placeholder="New skill name (e.g. React)..."
+                  className="h-9 w-56 rounded-lg border border-slate-300 bg-white px-3 text-sm text-slate-900 placeholder:text-slate-400 focus:border-blue-600 focus:outline-none focus:ring-3 focus:ring-blue-600/15"
+                  value={customSkillInput}
+                  maxLength={60}
+                  onChange={(event) => setCustomSkillInput(event.target.value)}
+                  onKeyDown={(event) => {
+                    if (event.key === "Enter") {
+                      event.preventDefault();
+                      addCustomSkill();
+                    }
+                  }}
                 />
-                <div className="filter-group" role="group" aria-label="Filter candidates">
-                  {(
-                    [
-                      ["all", "All"],
-                      ["submitted", "Completed"],
-                      ["active", "In progress"],
-                    ] as const
-                  ).map(([key, label]) => (
-                    <button
-                      key={key}
-                      type="button"
-                      className={filter === key ? "filter-chip active" : "filter-chip"}
-                      onClick={() => setFilter(key)}
-                    >
-                      {label}
-                    </button>
-                  ))}
-                </div>
-              </div>
-            </header>
-
-            <div className="table-wrap">
-              <table className="pro-table">
-                <thead>
-                  <tr>
-                    <th>Candidate</th>
-                    <th>Sittings</th>
-                    <th>Completed</th>
-                    <th>Latest status</th>
-                    <th>Last activity</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {candidates.map((candidate) => (
-                    <tr key={candidate.name}>
-                      <td>
-                        <div className="cell-user">
-                          <span className="avatar" aria-hidden="true">{initials(candidate.name)}</span>
-                          <div>
-                            <strong>{candidate.name}</strong>
-                            <span className="muted-cell">{candidate.lastExam}</span>
-                          </div>
-                        </div>
-                      </td>
-                      <td>{candidate.sittings}</td>
-                      <td>{candidate.submitted}</td>
-                      <td>
-                        <span className={candidateBadgeClass(candidate.lastStatus)}>{candidate.lastStatus}</span>
-                      </td>
-                      <td className="muted-cell">{when(candidate.lastStartedAt)}</td>
-                    </tr>
-                  ))}
-                  {candidates.length === 0 ? (
-                    <tr>
-                      <td colSpan={5} className="empty-row">
-                        {users === 0 ? "No candidates have sat an assessment yet." : "No candidates match your search or filter."}
-                      </td>
-                    </tr>
-                  ) : null}
-                </tbody>
-              </table>
-            </div>
-          </section>
-        ) : null}
-
-        {tab === "questions" ? (
-          <div className="studio-stack">
-            <section className="panel-card skill-workspace-card">
-              <header className="panel-head">
-                <div>
-                  <h2>1. Choose skill</h2>
-                  <p className="quiet-note">Pick a skill to filter the Question Bank, bulk upload Q&As, or create a new question.</p>
-                </div>
-                <div className="skill-add-row">
-                  <input
-                    type="text"
-                    className="search-input"
-                    placeholder="New skill name (e.g. React)..."
-                    value={customSkillInput}
-                    maxLength={60}
-                    onChange={(event) => setCustomSkillInput(event.target.value)}
-                    onKeyDown={(event) => {
-                      if (event.key === "Enter") {
-                        event.preventDefault();
-                        addCustomSkill();
-                      }
-                    }}
-                  />
-                  <button type="button" className="quiet" onClick={addCustomSkill} disabled={!customSkillInput.trim()}>
-                    + Add skill
-                  </button>
-                  {customSkillCheck.query ? (
-                    <div className="skill-check-card compact-skill-check" role="status">
-                      <p
-                        className={
-                          customSkillCheck.exists
-                            ? customSkillCheck.hasReadyQuestions
-                              ? "skill-check-status exists"
-                              : "skill-check-status exhausted"
-                            : "skill-check-status missing"
-                        }
-                      >
-                        {customSkillCheck.exactMatch
-                          ? `"${customSkillCheck.exactMatch.skill}" already exists (${customSkillCheck.exactMatch.count} unused / ${customSkillCheck.exactMatch.total ?? 0} total).`
-                          : `"${customSkillCheck.query}" is not in database yet.`}
-                      </p>
-                      {customSkillCheck.suggestions.length > 0 ? (
-                        <div className="skill-suggest-row">
-                          <span className="skill-suggest-label">Are you searching for:</span>
-                          <div className="quick-skill-pills">
-                            {customSkillCheck.suggestions.map((item) => (
-                              <button
-                                key={item.skill}
-                                type="button"
-                                className="suggest-chip"
-                                onClick={() => {
-                                  selectSkillWorkspace(item.skill);
-                                  setCustomSkillInput("");
-                                }}
-                              >
-                                {item.skill} ({item.count} ready)
-                              </button>
-                            ))}
-                          </div>
-                        </div>
-                      ) : null}
-                    </div>
-                  ) : null}
-                  <label className="per-sitting-box">
-                    <span>Questions / student</span>
-                    <input
-                      type="number"
-                      min={0}
-                      max={200}
-                      title="0 assigns all unused questions; set e.g. 5 or 10 so students receive separate subsets."
-                      value={questionsPerSitting}
-                      onChange={(event) => {
-                        setQuestionsPerSitting(Math.max(0, Number(event.target.value) || 0));
-                        setSettingSaved("");
-                      }}
-                    />
-                    <button
-                      type="button"
-                      className="mini-btn"
-                      onClick={() => {
-                        void updateAdminSettings(questionsPerSitting)
-                          .then((res) => {
-                            setQuestionsPerSitting(res.questionsPerSitting);
-                            setSettingSaved(res.questionsPerSitting === 0 ? "All unused" : `${res.questionsPerSitting}/student saved`);
-                          })
-                          .catch(() => undefined);
-                      }}
-                    >
-                      Save
-                    </button>
-                  </label>
-                  {settingSaved ? <span className="quiet-note">{settingSaved}</span> : null}
-                  {visibleQuestions.some((q) => Boolean(q.assignedTo)) ? (
-                    <button
-                      type="button"
-                      className="quiet"
-                      onClick={() => {
-                        void releaseAssignedQuestions({ skill: selectedSkill === "All" ? undefined : selectedSkill })
-                          .then((res) => {
-                            setQuestions(res.questions);
-                            setSettingSaved(`Released ${res.released} question(s)`);
-                          })
-                          .catch(() => undefined);
-                      }}
-                    >
-                      Release used ({visibleQuestions.filter((q) => Boolean(q.assignedTo)).length})
-                    </button>
-                  ) : null}
-                </div>
-              </header>
-              <div className="skill-chip-strip" role="group" aria-label="Filter question bank by skill">
                 <button
                   type="button"
-                  className={selectedSkill === "All" ? "skill-chip active" : "skill-chip"}
-                  onClick={() => selectSkillWorkspace("All")}
+                  className={UI.btnSecondary}
+                  onClick={addCustomSkill}
+                  disabled={!customSkillInput.trim()}
                 >
-                  All skills <span className="tab-count">{questions.length}</span>
+                  + Add skill
                 </button>
-                {allSkills.map((skill) => {
-                  const count = skillCounts.get(skill) ?? 0;
-                  const active = selectedSkill.toLowerCase() === skill.toLowerCase();
-                  return (
-                    <button
-                      key={skill}
-                      type="button"
-                      className={active ? "skill-chip active" : "skill-chip"}
-                      onClick={() => selectSkillWorkspace(skill)}
-                    >
-                      {skill} <span className="tab-count">{count}</span>
-                    </button>
-                  );
-                })}
-              </div>
-            </section>
-
-            <div className="studio-grid">
-              <aside className="panel-card">
-                <header className="panel-head">
-                  <div>
-                    <h2>Question bank</h2>
-                    <p className="quiet-note">
-                      {visibleQuestions.length} item{visibleQuestions.length === 1 ? "" : "s"}
-                      {selectedSkill === "All" ? " across all skills" : ` in ${selectedSkill}`}
-                    </p>
-                  </div>
-                  <div className="cmd-row">
-                    <button
-                      type="button"
-                      className={studioMode === "bulk" ? "primary" : "quiet"}
-                      onClick={() => {
-                        if (selectedSkill !== "All") setBulkSkill(selectedSkill);
-                        setStudioMode("bulk");
-                      }}
-                    >
-                      Bulk upload
-                    </button>
-                    <button type="button" className={studioMode === "single" && creating ? "primary" : "quiet"} onClick={() => startNewQuestion()}>
-                      + New Q
-                    </button>
-                  </div>
-                </header>
-                <ul className="studio-list">
-                  {visibleQuestions.map((question) => {
-                    const active = studioMode === "single" && !creating && draft.id === question.id;
-                    return (
-                      <li key={question.id}>
-                        <button
-                          type="button"
-                          className={active ? "studio-item active" : "studio-item"}
-                          onClick={() => loadQuestion(question)}
-                        >
-                          <div className="studio-item-top">
-                            <span className="mono">#{question.position} · {question.id}</span>
-                            <div className="cmd-row">
-                              <span className="kind-pill">{question.skill || "General"}</span>
-                              <span className="kind-pill">{question.kind}</span>
-                              {question.assignedTo ? (
-                                <span className="status-pill warn" title={`Assigned to ${question.assignedTo}`}>
-                                  Used: {question.assignedTo}
-                                </span>
-                              ) : (
-                                <span className="status-pill live">Unused</span>
-                              )}
-                            </div>
-                          </div>
-                          <p>{question.prompt}</p>
-                        </button>
-                      </li>
-                    );
-                  })}
-                  {visibleQuestions.length === 0 ? (
-                    <li className="empty-row">
-                      No questions in <strong>{selectedSkill}</strong> yet. Bulk upload Q&As or click <strong>+ New Q</strong> on the right.
-                    </li>
-                  ) : null}
-                </ul>
-              </aside>
-
-              {studioMode === "bulk" ? (
-                <section className="panel-card studio-editor">
-                  <header className="panel-head">
-                    <div>
-                      <h2>2. Bulk upload Q&amp;A to skill</h2>
-                      <p className="quiet-note">
-                        Select target skill, drop a CSV / JSON / TXT file or paste Q&amp;A blocks, review the preview, and upload.
-                      </p>
-                    </div>
-                    <div className="cmd-row">
-                      <button type="button" className="quiet" onClick={downloadTemplateCsv}>
-                        Download CSV template
-                      </button>
-                      <button type="button" className="quiet" onClick={() => startNewQuestion(bulkSkill)}>
-                        Create single Q
-                      </button>
-                    </div>
-                  </header>
-
-                  <form
-                    className="studio-form"
-                    onSubmit={(event) => {
-                      event.preventDefault();
-                      setBulkError("");
-                      setBulkSuccess("");
-                      if (bulkParsed.items.length === 0) {
-                        setBulkError("Add at least one valid question above before uploading.");
-                        return;
-                      }
-                      setBulkBusy(true);
-                      void bulkUploadQuestions({
-                        skill: bulkSkill.trim() || "General",
-                        replaceSkill: bulkReplace,
-                        items: bulkParsed.items,
-                      })
-                        .then((res) => {
-                          setQuestions(res.questions);
-                          setBulkRaw("");
-                          setSelectedSkill(res.skill);
-                          setBulkSuccess(
-                            `Done! Uploaded ${res.uploaded} Q&A item${res.uploaded === 1 ? "" : "s"} to "${res.skill}" (${res.created} new, ${res.updated} updated).`,
-                          );
-                        })
-                        .catch((err) => setBulkError(err instanceof Error ? err.message : "Bulk upload failed."))
-                        .finally(() => setBulkBusy(false));
-                    }}
-                  >
-                    <div className="editor-grid">
-                      <label className="field">
-                        <span>Target skill</span>
-                        <select
-                          value={bulkSkill}
-                          onChange={(event) => {
-                            setBulkSkill(event.target.value);
-                            setSelectedSkill(event.target.value);
-                            setBulkSuccess("");
-                          }}
-                        >
-                          {allSkills.map((skill) => (
-                            <option key={skill} value={skill}>
-                              {skill} ({skillCounts.get(skill) ?? 0})
-                            </option>
-                          ))}
-                        </select>
-                      </label>
-                      <label className="field">
-                        <span>Upload CSV / JSON / TXT file</span>
-                        <input
-                          type="file"
-                          accept=".csv,.tsv,.json,.txt"
-                          onChange={(event) => {
-                            const file = event.target.files?.[0];
-                            if (!file) return;
-                            setBulkError("");
-                            setBulkSuccess("");
-                            void file.text().then((text) => setBulkRaw(text)).catch(() => {
-                              setBulkError("Could not read selected file.");
-                            });
-                          }}
-                        />
-                      </label>
-                    </div>
-
-                    <label className="checkbox-line">
-                      <input
-                        type="checkbox"
-                        checked={bulkReplace}
-                        onChange={(event) => setBulkReplace(event.target.checked)}
-                      />
-                      <span>Replace existing questions in <strong>{bulkSkill}</strong> (unchecked adds to / updates skill bank)</span>
-                    </label>
-
-                    <label className="field">
-                      <span>Paste Q&amp;A (CSV with headers, JSON array, or plain Q: / A) B) C) D) / Answer: text)</span>
-                      <textarea
-                        className="bulk-textarea"
-                        placeholder={
-                          "Q: What HTTP code means Not Found?\nA) 200\nB) 401\nC) 404\nD) 500\nAnswer: C\n\nQ: Explain how indexes speed up SQL queries.\nType: written"
-                        }
-                        value={bulkRaw}
-                        onChange={(event) => {
-                          setBulkRaw(event.target.value);
-                          setBulkSuccess("");
-                        }}
-                      />
-                    </label>
-
-                    {bulkParsed.errors.length > 0 ? (
-                      <div className="bulk-errors">
-                        <strong>Fix {bulkParsed.errors.length} formatting issue(s):</strong>
-                        <ul>
-                          {bulkParsed.errors.slice(0, 6).map((msg) => (
-                            <li key={msg}>{msg}</li>
-                          ))}
-                        </ul>
-                      </div>
-                    ) : null}
-
-                    {bulkParsed.items.length > 0 ? (
-                      <div className="bulk-preview">
-                        <div className="gallery-head">
-                          <strong>Preview: {bulkParsed.items.length} valid question(s) ({bulkParsed.format.toUpperCase()})</strong>
-                          <span className="kind-pill">Skill: {bulkSkill}</span>
-                        </div>
-                        <div className="table-wrap">
-                          <table className="pro-table compact-table">
-                            <thead>
-                              <tr>
-                                <th>#</th>
-                                <th>Type</th>
-                                <th>Question</th>
-                                <th>Answer</th>
-                              </tr>
-                            </thead>
-                            <tbody>
-                              {bulkParsed.items.slice(0, 8).map((item, idx) => (
-                                <tr key={`${idx}-${item.prompt.slice(0, 16)}`}>
-                                  <td>{idx + 1}</td>
-                                  <td><span className="kind-pill">{item.kind}</span></td>
-                                  <td>{item.prompt}</td>
-                                  <td className="mono">{item.answer ? item.answer.toUpperCase() : "Written review"}</td>
-                                </tr>
-                              ))}
-                            </tbody>
-                          </table>
-                        </div>
-                        {bulkParsed.items.length > 8 ? (
-                          <p className="quiet-note">Showing first 8 of {bulkParsed.items.length} ready questions.</p>
-                        ) : null}
-                      </div>
-                    ) : null}
-
-                    {bulkError ? <p className="error">{bulkError}</p> : null}
-
-                    {bulkSuccess ? (
-                      <div className="bulk-success-bar">
-                        <p className="save-toast">{bulkSuccess}</p>
-                        <div className="cmd-row">
-                          <button type="button" className="primary" onClick={moveToNextSkillUpload}>
-                            Next skill &amp; upload →
-                          </button>
-                          <button type="button" className="quiet" onClick={() => startNewQuestion(bulkSkill)}>
-                            Create new question
-                          </button>
-                        </div>
-                      </div>
-                    ) : null}
-
-                    <div className="actions">
-                      <button
-                        type="submit"
-                        className="primary"
-                        disabled={bulkBusy || bulkParsed.items.length === 0}
-                      >
-                        {bulkBusy
-                          ? "Uploading..."
-                          : `Upload ${bulkParsed.items.length || ""} Q&A${bulkParsed.items.length === 1 ? "" : "s"} to ${bulkSkill}`}
-                      </button>
-                      {bulkRaw ? (
-                        <button
-                          type="button"
-                          className="quiet"
-                          onClick={() => {
-                            setBulkRaw("");
-                            setBulkError("");
-                          }}
-                        >
-                          Clear
-                        </button>
-                      ) : null}
-                    </div>
-                  </form>
-                </section>
-              ) : (
-                <section className="panel-card studio-editor">
-                  <header className="panel-head">
-                    <div>
-                      <h2>{creating ? "Create new question" : `Edit question: ${draft.id}`}</h2>
-                      <p className="quiet-note">
-                        {creating
-                          ? "Add a multiple-choice or written prompt directly to a skill."
-                          : "Update skill, prompt text, options, or marked answer key."}
-                      </p>
-                    </div>
-                    <div className="cmd-row">
-                      <button type="button" className="quiet" onClick={() => setStudioMode("bulk")}>
-                        Switch to bulk upload
-                      </button>
-                      <span className={creating ? "status-pill live" : "status-pill done"}>
-                        {creating ? "New draft" : "Editing"}
-                      </span>
-                    </div>
-                  </header>
-
-                  <form
-                    className="studio-form"
-                    onSubmit={(event) => {
-                      event.preventDefault();
-                      setQuestionError("");
-                      setQuestionSaved("");
-                      const skillVal = draft.skill.trim() || "General";
-                      const body: StaffQuestion = {
-                        ...draft,
-                        skill: skillVal,
-                        id: draft.id.trim(),
-                        options: draft.kind === "written" ? [] : draft.options.filter((option) => option.label.trim()),
-                        answer: draft.kind === "written" ? null : draft.answer,
-                      };
-                      void saveQuestion(body, creating)
-                        .then(() => listStaffQuestions())
-                        .then((next) => {
-                          setQuestions(next);
-                          setCreating(true);
-                          setDraft(makeEmptyQuestion(skillVal));
-                          setQuestionSaved(`Question saved to "${skillVal}".`);
-                        })
-                        .catch((err) =>
-                          setQuestionError(
-                            err instanceof Error ? err.message : "The question was not saved. Check the prompt, options, and answer.",
-                          ),
-                        );
-                    }}
-                  >
-                    <div className="three-col-grid">
-                      <label className="field">
-                        <span>Skill</span>
-                        <select
-                          value={allSkills.some((s) => s.toLowerCase() === draft.skill.toLowerCase()) ? draft.skill : ""}
-                          onChange={(event) => setDraft({ ...draft, skill: event.target.value })}
-                        >
-                          {allSkills.map((skill) => (
-                            <option key={skill} value={skill}>{skill}</option>
-                          ))}
-                        </select>
-                      </label>
-                      <label className="field">
-                        <span>Question ID (optional if new)</span>
-                        <input
-                          placeholder="Auto-generated if blank"
-                          value={draft.id}
-                          disabled={!creating}
-                          onChange={(event) => setDraft({ ...draft, id: event.target.value })}
-                        />
-                      </label>
-                      <label className="field">
-                        <span>Question kind</span>
-                        <select
-                          value={draft.kind}
-                          onChange={(event) => setDraft({ ...draft, kind: event.target.value as StaffQuestion["kind"] })}
-                        >
-                          <option value="choice">Multiple choice</option>
-                          <option value="written">Written response</option>
-                        </select>
-                      </label>
-                    </div>
-
-                    <label className="field">
-                      <span>Prompt</span>
-                      <textarea
-                        placeholder="Write the assessment scenario or question..."
-                        value={draft.prompt}
-                        onChange={(event) => setDraft({ ...draft, prompt: event.target.value })}
-                      />
-                    </label>
-
-                    {draft.kind === "choice" ? (
-                      <div className="options-studio">
-                        <div className="options-grid">
-                          {draft.options.map((option, optionIndex) => (
-                            <label className="field" key={option.id}>
-                              <span>Option {option.id.toUpperCase()}</span>
-                              <input
-                                placeholder={`Choice ${option.id.toUpperCase()}`}
-                                value={option.label}
-                                onChange={(event) => {
-                                  const options = draft.options.map((item, itemIndex) =>
-                                    itemIndex === optionIndex ? { ...item, label: event.target.value } : item,
-                                  );
-                                  setDraft({ ...draft, options });
-                                }}
-                              />
-                            </label>
-                          ))}
-                        </div>
-                        <label className="field answer-select">
-                          <span>Correct answer</span>
-                          <select
-                            value={draft.answer ?? "a"}
-                            onChange={(event) => setDraft({ ...draft, answer: event.target.value })}
-                          >
-                            {draft.options.map((option) => (
-                              <option key={option.id} value={option.id}>
-                                Option {option.id.toUpperCase()}
-                              </option>
-                            ))}
-                          </select>
-                        </label>
-                      </div>
-                    ) : null}
-
-                    {questionError ? <p className="error">{questionError}</p> : null}
-                    {questionSaved ? <p className="save-toast">{questionSaved}</p> : null}
-
-                    <div className="actions">
-                      <button type="submit" className="primary">
-                        {creating ? "Publish question" : "Save changes"}
-                      </button>
-                      <button type="button" className="quiet" onClick={() => startNewQuestion()}>
-                        Reset form
-                      </button>
-                      {!creating && draft.id ? (
-                        <button
-                          type="button"
-                          className="btn-danger-outline"
-                          onClick={() => {
-                            void deleteQuestion(draft.id)
-                              .then(() => listStaffQuestions())
-                              .then((next) => {
-                                setQuestions(next);
-                                startNewQuestion();
-                                setQuestionSaved("Question removed from bank.");
-                              })
-                              .catch(() => setQuestionError("Could not delete question."));
-                          }}
-                        >
-                          Delete question
-                        </button>
-                      ) : null}
-                    </div>
-                  </form>
-                </section>
-              )}
-            </div>
-          </div>
-        ) : null}
-
-        {tab === "invites" ? (
-          <div className="studio-grid">
-            <section className="panel-card">
-              <header className="panel-head">
-                <div>
-                  <h2>Create invite code</h2>
-                  <p className="quiet-note">Lock a sitting to an exam profile and optional pre-registered ID photo.</p>
-                </div>
-              </header>
-              <form
-                className="studio-form"
-                onSubmit={(event) => {
-                  event.preventDefault();
-                  setInviteError("");
-                  setInviteBusy(true);
-                  void createInvite({
-                    candidateName: inviteCandidate.trim() || undefined,
-                    profileId: inviteProfile,
-                    skill: inviteSkill || undefined,
-                    questionCount: inviteQuestionCount.trim() ? Math.max(1, Number(inviteQuestionCount) || 1) : undefined,
-                    refShot: inviteRefShot || undefined,
-                    maxUses: Math.max(1, Number(inviteMaxUses) || 1),
-                    expiresHours: Math.max(1, Number(inviteHours) || 48),
-                  })
-                    .then((created) => {
-                      setCreatedInvite(created);
-                      setInviteCandidate("");
-                      setInviteQuestionCount("");
-                      setInviteRefShot("");
-                      return listInvites().then(setInvites);
-                    })
-                    .catch((err) => setInviteError(err instanceof Error ? err.message : "Could not create invite."))
-                    .finally(() => setInviteBusy(false));
-                }}
-              >
-                <div className="editor-grid">
-                  <label className="field">
-                    <span>Candidate name (optional)</span>
-                    <input
-                      type="text"
-                      placeholder="Leave blank for any candidate"
-                      value={inviteCandidate}
-                      onChange={(event) => setInviteCandidate(event.target.value)}
-                    />
-                  </label>
-                  <label className="field">
-                    <span>Questions for student (optional)</span>
-                    <input
-                      type="number"
-                      min={1}
-                      max={200}
-                      placeholder={questionsPerSitting > 0 ? `Default (${questionsPerSitting})` : "All unused"}
-                      value={inviteQuestionCount}
-                      onChange={(event) => setInviteQuestionCount(event.target.value)}
-                    />
-                  </label>
-                </div>
-                <div className="three-col-grid">
-                  <label className="field">
-                    <span>Exam profile</span>
-                    <select value={inviteProfile} onChange={(event) => setInviteProfile(event.target.value)}>
-                      {PROFILES.map((item) => (
-                        <option key={item.id} value={item.id}>{item.label}</option>
-                      ))}
-                    </select>
-                  </label>
-                  <label className="field">
-                    <span>Skill focus (optional — any skill, even if not in DB yet)</span>
-                    <input
-                      type="text"
-                      list="invite-skill-options"
-                      placeholder={`All skills (${questions.length}) or type e.g. SQL`}
-                      value={inviteSkill}
-                      onChange={(event) => setInviteSkill(event.target.value)}
-                    />
-                    <datalist id="invite-skill-options">
-                      {allSkills.map((skill) => (
-                        <option key={skill} value={skill}>
-                          {skill} ({skillCounts.get(skill) ?? 0})
-                        </option>
-                      ))}
-                    </datalist>
-                  </label>
-                  <label className="field">
-                    <span>Max uses</span>
-                    <input
-                      type="number"
-                      min={1}
-                      max={500}
-                      value={inviteMaxUses}
-                      onChange={(event) => setInviteMaxUses(Number(event.target.value))}
-                    />
-                  </label>
-                </div>
-                <label className="field">
-                  <span>Expires after (hours)</span>
+                <label className="inline-flex items-center gap-2 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-semibold text-slate-700">
+                  <span>Questions / student</span>
                   <input
                     type="number"
-                    min={1}
-                    max={720}
-                    value={inviteHours}
-                    onChange={(event) => setInviteHours(Number(event.target.value))}
-                  />
-                </label>
-                <label className="field">
-                  <span>Pre-registered ID photo (optional)</span>
-                  <input
-                    type="file"
-                    accept="image/*"
+                    min={0}
+                    max={200}
+                    title="0 assigns all unused questions; set e.g. 5 or 10 so students receive separate subsets."
+                    className="h-7 w-16 rounded-md border border-slate-300 bg-white px-2 text-xs font-semibold text-slate-900"
+                    value={questionsPerSitting}
                     onChange={(event) => {
-                      const file = event.target.files?.[0];
-                      if (!file) return;
-                      void resizePhotoFile(file)
-                        .then(setInviteRefShot)
-                        .catch((err) => setInviteError(err instanceof Error ? err.message : "Image load failed."));
+                      setQuestionsPerSitting(Math.max(0, Number(event.target.value) || 0));
+                      setSettingSaved("");
                     }}
                   />
+                  <button
+                    type="button"
+                    className={UI.miniPrimary}
+                    onClick={() => {
+                      void updateAdminSettings(questionsPerSitting)
+                        .then((res) => {
+                          setQuestionsPerSitting(res.questionsPerSitting);
+                          setSettingSaved(res.questionsPerSitting === 0 ? "All unused" : `${res.questionsPerSitting}/student saved`);
+                        })
+                        .catch(() => undefined);
+                    }}
+                  >
+                    Save
+                  </button>
                 </label>
-                {inviteRefShot ? (
-                  <div className="invite-preview-row">
-                    <img src={inviteRefShot} alt="Pre-registered ID preview" className="invite-thumb" />
-                    <button type="button" className="quiet" onClick={() => setInviteRefShot("")}>Remove photo</button>
-                  </div>
-                ) : null}
-                {inviteError ? <p className="error">{inviteError}</p> : null}
-                {createdInvite ? (
-                  <div className="invite-code-banner">
-                    <div>
-                      <span className="quiet-note">Invite code ready</span>
-                      <strong className="mono">{createdInvite.code}</strong>
-                    </div>
-                    <button
-                      type="button"
-                      className="mini-btn"
-                      onClick={() => void navigator.clipboard?.writeText(createdInvite.code).catch(() => undefined)}
-                    >
-                      Copy
-                    </button>
-                  </div>
-                ) : null}
-                <div className="actions">
-                  <button type="submit" className="primary" disabled={inviteBusy}>
-                    {inviteBusy ? "Generating..." : "Generate invite"}
+                {settingSaved ? <span className="text-xs font-medium text-emerald-700">{settingSaved}</span> : null}
+                {visibleQuestions.some((q) => Boolean(q.assignedTo)) ? (
+                  <button
+                    type="button"
+                    className={UI.btnSecondary}
+                    onClick={() => {
+                      void releaseAssignedQuestions({ skill: selectedSkill === "All" ? undefined : selectedSkill })
+                        .then((res) => {
+                          setQuestions(res.questions);
+                          setSettingSaved(`Released ${res.released} question(s)`);
+                        })
+                        .catch(() => undefined);
+                    }}
+                  >
+                    Release used ({visibleQuestions.filter((q) => Boolean(q.assignedTo)).length})
                   </button>
-                </div>
-              </form>
-            </section>
+                ) : null}
 
-            <section className="panel-card">
-              <header className="panel-head">
-                <div>
-                  <h2>Issued invites</h2>
-                  <p className="quiet-note">{invites.length} active or historical invite codes</p>
-                </div>
-              </header>
-              <div className="table-wrap">
-                <table className="pro-table">
-                  <thead>
-                    <tr>
-                      <th>Code</th>
-                      <th>Candidate</th>
-                      <th>Profile</th>
-                      <th>Skill</th>
-                      <th>ID Photo</th>
-                      <th>Uses</th>
-                      <th>Expires</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {invites.map((inv) => (
-                      <tr key={inv.code}>
-                        <td className="mono"><strong>{inv.code}</strong></td>
-                        <td>{inv.candidateName ?? "Open"}</td>
-                        <td>{inv.profileId}</td>
-                        <td><span className="kind-pill">{inv.skill || "All skills"}</span></td>
-                        <td>{inv.hasRefShot ? <span className="status-pill done">Locked</span> : "Candidate uploads"}</td>
-                        <td>{inv.usedCount} / {inv.maxUses}</td>
-                        <td className="muted-cell">{inv.expiresAt ? when(inv.expiresAt) : "Never"}</td>
-                      </tr>
-                    ))}
-                    {invites.length === 0 ? (
-                      <tr><td colSpan={7} className="empty-row">No invites created yet.</td></tr>
-                    ) : null}
-                  </tbody>
-                </table>
-              </div>
-            </section>
-          </div>
-        ) : null}
-
-        {tab === "ai" ? (
-          <div className="studio-grid">
-            <section className="panel-card">
-              <header className="panel-head">
-                <div>
-                  <h2>AI Agent keys &amp; providers</h2>
-                  <p className="quiet-note">
-                    Configure Antigravity, Groq, OpenAI, Gemini, or custom endpoints. Keys are stored safely in backend DB/env.
-                  </p>
-                </div>
-                <span className={aiSettings?.anyConfigured ? "status-pill live" : "status-pill warn"}>
-                  {aiSettings?.anyConfigured ? "AI Ready" : "No keys set"}
-                </span>
-              </header>
-              <form
-                className="studio-form"
-                onSubmit={(event) => {
-                  event.preventDefault();
-                  setAiSettingsMsg("");
-                  setAiSettingsErr("");
-                  setAiSettingsBusy(true);
-                  void updateAiSettings({
-                    preferredProvider: aiProvider,
-                    defaultCount: Math.max(1, Math.min(50, Number(aiDefaultCount) || 30)),
-                    antigravityApiKey: aiKeyDraft.antigravity,
-                    antigravityBaseUrl: aiUrlDraft.antigravity,
-                    antigravityModel: aiModelDraft.antigravity,
-                    groqApiKey: aiKeyDraft.groq,
-                    groqModel: aiModelDraft.groq,
-                    openaiApiKey: aiKeyDraft.openai,
-                    openaiBaseUrl: aiUrlDraft.openai,
-                    openaiModel: aiModelDraft.openai,
-                    geminiApiKey: aiKeyDraft.gemini,
-                    geminiModel: aiModelDraft.gemini,
-                    customApiKey: aiKeyDraft.custom,
-                    customBaseUrl: aiUrlDraft.custom,
-                    customModel: aiModelDraft.custom,
-                  })
-                    .then((updated) => {
-                      setAiSettings(updated);
-                      setAiKeyDraft({});
-                      setAiSettingsMsg("AI provider keys & defaults saved.");
-                      return getAiSettings().then(setAiSettings);
-                    })
-                    .catch((err) => setAiSettingsErr(err instanceof Error ? err.message : "Could not save AI settings."))
-                    .finally(() => setAiSettingsBusy(false));
-                }}
-              >
-                <div className="editor-grid">
-                  <label className="field">
-                    <span>Active provider mode</span>
-                    <select value={aiProvider} onChange={(event) => setAiProvider(event.target.value)}>
-                      <option value="auto">Auto (use first working key)</option>
-                      <option value="antigravity">Antigravity</option>
-                      <option value="groq">Groq</option>
-                      <option value="openai">OpenAI</option>
-                      <option value="gemini">Google Gemini</option>
-                      <option value="custom">Custom OpenAI-compatible</option>
-                    </select>
-                  </label>
-                  <label className="field">
-                    <span>Default Q&amp;As generated per missing skill</span>
-                    <input
-                      type="number"
-                      min={1}
-                      max={50}
-                      value={aiDefaultCount}
-                      onChange={(event) => setAiDefaultCount(Number(event.target.value))}
-                    />
-                  </label>
-                </div>
-
-                {(aiSettings?.providers ?? []).map((prov) => (
-                  <div key={prov.id} className="ai-provider-box">
-                    <div className="gallery-head">
-                      <strong>{prov.label}</strong>
-                      <span className={prov.configured ? "status-pill live" : "status-pill done"}>
-                        {prov.configured ? `Configured (${prov.maskedKey})` : "Not set"}
-                      </span>
-                    </div>
-                    <div className={prov.id === "antigravity" || prov.id === "custom" ? "three-col-grid" : "editor-grid"}>
-                      <label className="field">
-                        <span>API key (leave blank to keep current)</span>
-                        <input
-                          type="password"
-                          autoComplete="new-password"
-                          placeholder={prov.configured ? `Saved (${prov.maskedKey})` : `Paste ${prov.label} key...`}
-                          value={aiKeyDraft[prov.id] ?? ""}
-                          onChange={(event) =>
-                            setAiKeyDraft((prev) => ({ ...prev, [prov.id]: event.target.value }))
-                          }
-                        />
-                      </label>
-                      <label className="field">
-                        <span>Model</span>
-                        <input
-                          type="text"
-                          placeholder={prov.model || "Model ID"}
-                          value={aiModelDraft[prov.id] ?? prov.model}
-                          onChange={(event) =>
-                            setAiModelDraft((prev) => ({ ...prev, [prov.id]: event.target.value }))
-                          }
-                        />
-                      </label>
-                      {prov.id === "antigravity" || prov.id === "custom" ? (
-                        <label className="field">
-                          <span>Base URL {prov.id === "antigravity" ? "(optional)" : "(required)"}</span>
-                          <input
-                            type="url"
-                            placeholder="https://..."
-                            value={aiUrlDraft[prov.id] ?? prov.baseUrl}
-                            onChange={(event) =>
-                              setAiUrlDraft((prev) => ({ ...prev, [prov.id]: event.target.value }))
-                            }
-                          />
-                        </label>
-                      ) : null}
-                    </div>
-                  </div>
-                ))}
-
-                {aiSettingsErr ? <p className="error">{aiSettingsErr}</p> : null}
-                {aiSettingsMsg ? <p className="save-toast">{aiSettingsMsg}</p> : null}
-                <div className="actions">
-                  <button type="submit" className="primary" disabled={aiSettingsBusy}>
-                    {aiSettingsBusy ? "Saving..." : "Save AI agent settings"}
-                  </button>
-                </div>
-              </form>
-            </section>
-
-            <section className="panel-card">
-              <header className="panel-head">
-                <div>
-                  <h2>Generate Q&amp;As with AI Agent</h2>
-                  <p className="quiet-note">
-                    Pre-generate Q&amp;As for any skill (or let candidates trigger generation automatically when a skill is missing).
-                  </p>
-                </div>
-              </header>
-              <form
-                className="studio-form"
-                onSubmit={(event) => {
-                  event.preventDefault();
-                  setAiGenErr("");
-                  setAiGenDone("");
-                  const skill = aiGenSkill.trim();
-                  if (!skill) return;
-                  void adminGenerateQuestions({
-                    skill,
-                    count: Math.max(1, Math.min(50, Number(aiGenCount) || 30)),
-                    provider: aiProvider === "auto" ? undefined : aiProvider,
-                  })
-                    .then(setAiGenJob)
-                    .catch((err) => setAiGenErr(err instanceof Error ? err.message : "Could not start AI generation."));
-                }}
-              >
-                <div className="editor-grid">
-                  <label className="field">
-                    <span>Target skill</span>
-                    <input
-                      type="text"
-                      placeholder="e.g. SQL, Python, Docker, System Design"
-                      value={aiGenSkill}
-                      onChange={(event) => setAiGenSkill(event.target.value)}
-                    />
-                  </label>
-                  <label className="field">
-                    <span>Questions to generate</span>
-                    <input
-                      type="number"
-                      min={1}
-                      max={50}
-                      value={aiGenCount}
-                      onChange={(event) => setAiGenCount(Number(event.target.value))}
-                    />
-                  </label>
-                </div>
-
-                {aiSkillCheck.query ? (
-                  <div className="skill-check-card" role="status">
+                {customSkillCheck.query ? (
+                  <div className="basis-full rounded-lg border border-slate-200 bg-slate-50 px-3 py-2.5 grid gap-1.5" role="status">
                     <p
-                      className={
-                        aiSkillCheck.exists
-                          ? aiSkillCheck.hasReadyQuestions
-                            ? "skill-check-status exists"
-                            : "skill-check-status exhausted"
-                          : "skill-check-status missing"
-                      }
+                      className={`text-xs font-semibold ${
+                        customSkillCheck.exists
+                          ? customSkillCheck.hasReadyQuestions
+                            ? "text-emerald-700"
+                            : "text-amber-700"
+                          : "text-[#0e2744]"
+                      }`}
                     >
-                      {aiSkillCheck.exactMatch
-                        ? `"${aiSkillCheck.exactMatch.skill}" exists in DB (${aiSkillCheck.exactMatch.count} unused of ${aiSkillCheck.exactMatch.total ?? 0} total).`
-                        : `"${aiSkillCheck.query}" is missing from DB — clicking Generate will create and save Q&As.`}
+                      {customSkillCheck.exactMatch
+                        ? `"${customSkillCheck.exactMatch.skill}" already exists (${customSkillCheck.exactMatch.count} unused / ${customSkillCheck.exactMatch.total ?? 0} total).`
+                        : `"${customSkillCheck.query}" is not in database yet.`}
                     </p>
-                    {aiSkillCheck.suggestions.length > 0 ? (
-                      <div className="skill-suggest-row">
-                        <span className="skill-suggest-label">
-                          {aiSkillCheck.exactMatch
-                            ? "Similar existing skills:"
-                            : "Are you searching for this skill?"}
-                        </span>
-                        <div className="quick-skill-pills">
-                          {aiSkillCheck.suggestions.map((item) => (
+                    {customSkillCheck.suggestions.length > 0 ? (
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="text-xs font-semibold text-slate-500">Are you searching for:</span>
+                        <div className="flex flex-wrap gap-1.5">
+                          {customSkillCheck.suggestions.map((item) => (
                             <button
                               key={item.skill}
                               type="button"
-                              className="suggest-chip"
-                              onClick={() => setAiGenSkill(item.skill)}
+                              className="rounded-full border border-blue-200 bg-blue-50 px-2.5 py-1 text-xs font-semibold text-[#0e2744] hover:bg-[#0e2744] hover:text-white transition"
+                              onClick={() => {
+                                selectSkillWorkspace(item.skill);
+                                setCustomSkillInput("");
+                              }}
                             >
-                              {item.skill} ({item.count} ready / {item.total ?? 0})
+                              {item.skill} ({item.count} ready)
                             </button>
                           ))}
                         </div>
@@ -1519,125 +781,1157 @@ export function AdminPanel() {
                     ) : null}
                   </div>
                 ) : null}
-
-                {aiGenJob?.status === "processing" ? (
-                  <div className="ai-processing-card" role="status">
-                    <div className="ai-spinner" aria-hidden="true" />
-                    <div>
-                      <strong>We are processing “{aiGenJob.skill}”…</strong>
-                      <p>{aiGenJob.message}</p>
-                    </div>
-                  </div>
-                ) : null}
-                {aiGenErr ? <p className="error">{aiGenErr}</p> : null}
-                {aiGenDone ? <p className="save-toast">{aiGenDone}</p> : null}
-
-                <div className="actions">
-                  <button
-                    type="submit"
-                    className="primary"
-                    disabled={!aiGenSkill.trim() || aiGenJob?.status === "processing"}
-                  >
-                    {aiGenJob?.status === "processing" ? "Generating & saving..." : "Generate & Save Q&As"}
-                  </button>
-                </div>
-              </form>
-
-              <header className="panel-head">
-                <div>
-                  <h3>Recent AI generation jobs</h3>
-                </div>
-              </header>
-              <div className="table-wrap">
-                <table className="pro-table compact-table">
-                  <thead>
-                    <tr>
-                      <th>Skill</th>
-                      <th>Provider</th>
-                      <th>Status</th>
-                      <th>Saved</th>
-                      <th>Note</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {(aiSettings?.recentJobs ?? []).map((job) => (
-                      <tr key={job.jobId ?? `${job.skill}-${job.message}`}>
-                        <td><strong>{job.skill}</strong></td>
-                        <td className="mono">{job.provider || "—"}</td>
-                        <td>
-                          <span
-                            className={
-                              job.status === "completed"
-                                ? "status-pill live"
-                                : job.status === "failed"
-                                  ? "status-pill danger"
-                                  : "status-pill warn"
-                            }
-                          >
-                            {job.status}
-                          </span>
-                        </td>
-                        <td>{job.generatedCount ?? 0}</td>
-                        <td className="muted-cell">{job.error || job.message}</td>
-                      </tr>
-                    ))}
-                    {(aiSettings?.recentJobs ?? []).length === 0 ? (
-                      <tr><td colSpan={5} className="empty-row">No AI generation jobs run yet.</td></tr>
-                    ) : null}
-                  </tbody>
-                </table>
               </div>
-            </section>
-          </div>
-        ) : null}
-
-        {tab === "idchecks" ? <IdCheckQueue /> : null}
-
-        {tab === "audit" ? (
-          <section className="panel-card">
-            <header className="panel-head">
-              <div>
-                <h2>Immutable staff audit log</h2>
-                <p className="quiet-note">Records every login, question edit, invite creation, proctor action, and CSV export.</p>
-              </div>
+            </header>
+            <div className="flex flex-wrap gap-2 px-5 py-3.5" role="group" aria-label="Filter question bank by skill">
               <button
                 type="button"
-                className="quiet"
-                onClick={() => void listAuditLogs().then(setAuditLogs).catch(() => undefined)}
+                onClick={() => selectSkillWorkspace("All")}
+                className={`inline-flex items-center gap-2 rounded-full border px-3 py-1.5 text-xs font-semibold transition ${
+                  selectedSkill === "All"
+                    ? "border-[#0e2744] bg-[#0e2744] text-white"
+                    : "border-slate-300 bg-slate-50 text-slate-700 hover:border-[#0e2744] hover:text-[#0e2744]"
+                }`}
               >
-                Refresh log
+                <span>All skills</span>
+                <span
+                  className={`rounded-full px-1.5 py-0.5 text-[11px] font-bold ${
+                    selectedSkill === "All" ? "bg-white/20 text-white" : "bg-slate-200/80 text-[#0e2744]"
+                  }`}
+                >
+                  {questions.length}
+                </span>
               </button>
+              {allSkills.map((skill) => {
+                const count = skillCounts.get(skill) ?? 0;
+                const active = selectedSkill.toLowerCase() === skill.toLowerCase();
+                return (
+                  <button
+                    key={skill}
+                    type="button"
+                    onClick={() => selectSkillWorkspace(skill)}
+                    className={`inline-flex items-center gap-2 rounded-full border px-3 py-1.5 text-xs font-semibold transition ${
+                      active
+                        ? "border-[#0e2744] bg-[#0e2744] text-white"
+                        : "border-slate-300 bg-slate-50 text-slate-700 hover:border-[#0e2744] hover:text-[#0e2744]"
+                    }`}
+                  >
+                    <span>{skill}</span>
+                    <span
+                      className={`rounded-full px-1.5 py-0.5 text-[11px] font-bold ${
+                        active ? "bg-white/20 text-white" : "bg-slate-200/80 text-[#0e2744]"
+                      }`}
+                    >
+                      {count}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          </section>
+
+          <div className="grid grid-cols-1 items-start gap-5 lg:grid-cols-[minmax(300px,0.9fr)_minmax(0,1.4fr)]">
+            <aside className={UI.card}>
+              <header className={UI.cardHead}>
+                <div>
+                  <h2 className={UI.cardTitle}>Question bank</h2>
+                  <p className={UI.cardSub}>
+                    {visibleQuestions.length} item{visibleQuestions.length === 1 ? "" : "s"}
+                    {selectedSkill === "All" ? " across all skills" : ` in ${selectedSkill}`}
+                  </p>
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    className={studioMode === "bulk" ? UI.btnPrimary : UI.btnSecondary}
+                    onClick={() => {
+                      if (selectedSkill !== "All") setBulkSkill(selectedSkill);
+                      setStudioMode("bulk");
+                    }}
+                  >
+                    Bulk upload
+                  </button>
+                  <button
+                    type="button"
+                    className={studioMode === "single" && creating ? UI.btnPrimary : UI.btnSecondary}
+                    onClick={() => startNewQuestion()}
+                  >
+                    + New Q
+                  </button>
+                </div>
+              </header>
+              <ul className="grid max-h-[560px] gap-2 overflow-y-auto p-3">
+                {visibleQuestions.map((question) => {
+                  const active = studioMode === "single" && !creating && draft.id === question.id;
+                  return (
+                    <li key={question.id} className="min-w-0">
+                      <button
+                        type="button"
+                        onClick={() => loadQuestion(question)}
+                        className={`grid w-full min-w-0 gap-2 rounded-xl border px-3.5 py-3 text-left transition ${
+                          active
+                            ? "border-blue-500 bg-blue-50/75 shadow-[inset_3px_0_0_#2563eb]"
+                            : "border-slate-200 bg-white hover:border-slate-400 hover:bg-slate-50"
+                        }`}
+                      >
+                        <div className="flex min-w-0 items-center justify-between gap-2">
+                          <span className={`${UI.mono} truncate`}>
+                            #{question.position} · {question.id}
+                          </span>
+                          <div className="flex flex-none items-center gap-1.5">
+                            <span className={UI.kindPill}>{question.skill || "General"}</span>
+                            <span className={UI.kindPill}>{question.kind}</span>
+                            {question.assignedTo ? (
+                              <span
+                                className={pillClass("warn")}
+                                title={`Assigned to ${question.assignedTo}`}
+                              >
+                                Used: {question.assignedTo}
+                              </span>
+                            ) : (
+                              <span className={pillClass("live")}>Unused</span>
+                            )}
+                          </div>
+                        </div>
+                        <p className="text-sm leading-snug text-slate-800">{question.prompt}</p>
+                      </button>
+                    </li>
+                  );
+                })}
+                {visibleQuestions.length === 0 ? (
+                  <li className="px-4 py-8 text-center text-sm text-slate-500">
+                    No questions in <strong>{selectedSkill}</strong> yet. Bulk upload Q&amp;As or click{" "}
+                    <strong>+ New Q</strong> on the right.
+                  </li>
+                ) : null}
+              </ul>
+            </aside>
+
+            {studioMode === "bulk" ? (
+              <section className={UI.card}>
+                <header className={UI.cardHead}>
+                  <div>
+                    <h2 className={UI.cardTitle}>2. Bulk upload Q&amp;A to skill</h2>
+                    <p className={UI.cardSub}>
+                      Select target skill, drop a CSV / JSON / TXT file or paste Q&amp;A blocks, review the preview, and upload.
+                    </p>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button type="button" className={UI.btnSecondary} onClick={downloadTemplateCsv}>
+                      Download CSV template
+                    </button>
+                    <button type="button" className={UI.btnSecondary} onClick={() => startNewQuestion(bulkSkill)}>
+                      Create single Q
+                    </button>
+                  </div>
+                </header>
+
+                <form
+                  className="grid min-w-0 gap-4 p-5"
+                  onSubmit={(event) => {
+                    event.preventDefault();
+                    setBulkError("");
+                    setBulkSuccess("");
+                    if (bulkParsed.items.length === 0) {
+                      setBulkError("Add at least one valid question above before uploading.");
+                      return;
+                    }
+                    setBulkBusy(true);
+                    void bulkUploadQuestions({
+                      skill: bulkSkill.trim() || "General",
+                      replaceSkill: bulkReplace,
+                      items: bulkParsed.items,
+                    })
+                      .then((res) => {
+                        setQuestions(res.questions);
+                        setBulkRaw("");
+                        setSelectedSkill(res.skill);
+                        setBulkSuccess(
+                          `Done! Uploaded ${res.uploaded} Q&A item${res.uploaded === 1 ? "" : "s"} to "${res.skill}" (${res.created} new, ${res.updated} updated).`,
+                        );
+                      })
+                      .catch((err) => setBulkError(err instanceof Error ? err.message : "Bulk upload failed."))
+                      .finally(() => setBulkBusy(false));
+                  }}
+                >
+                  <div className="grid grid-cols-1 items-end gap-3.5 sm:grid-cols-2">
+                    <label className={UI.field}>
+                      <span className={UI.label}>Target skill</span>
+                      <select
+                        className={UI.select}
+                        value={bulkSkill}
+                        onChange={(event) => {
+                          setBulkSkill(event.target.value);
+                          setSelectedSkill(event.target.value);
+                          setBulkSuccess("");
+                        }}
+                      >
+                        {allSkills.map((skill) => (
+                          <option key={skill} value={skill}>
+                            {skill} ({skillCounts.get(skill) ?? 0})
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                    <label className={UI.field}>
+                      <span className={UI.label}>Upload CSV / JSON / TXT file</span>
+                      <input
+                        type="file"
+                        accept=".csv,.tsv,.json,.txt"
+                        className={UI.file}
+                        onChange={(event) => {
+                          const file = event.target.files?.[0];
+                          if (!file) return;
+                          setBulkError("");
+                          setBulkSuccess("");
+                          void file
+                            .text()
+                            .then((text) => setBulkRaw(text))
+                            .catch(() => {
+                              setBulkError("Could not read selected file.");
+                            });
+                        }}
+                      />
+                    </label>
+                  </div>
+
+                  <label className="flex items-center gap-2.5 text-sm text-slate-700">
+                    <input
+                      type="checkbox"
+                      className="h-4 w-4 rounded border-slate-300 text-[#0e2744]"
+                      checked={bulkReplace}
+                      onChange={(event) => setBulkReplace(event.target.checked)}
+                    />
+                    <span>
+                      Replace existing questions in <strong>{bulkSkill}</strong> (unchecked adds to / updates skill bank)
+                    </span>
+                  </label>
+
+                  <label className={UI.field}>
+                    <span className={UI.label}>
+                      Paste Q&amp;A (CSV with headers, JSON array, or plain Q: / A) B) C) D) / Answer: text)
+                    </span>
+                    <textarea
+                      className={`${UI.textarea} min-h-44 font-mono text-xs leading-relaxed`}
+                      placeholder={
+                        "Q: What HTTP code means Not Found?\nA) 200\nB) 401\nC) 404\nD) 500\nAnswer: C\n\nQ: Explain how indexes speed up SQL queries.\nType: written"
+                      }
+                      value={bulkRaw}
+                      onChange={(event) => {
+                        setBulkRaw(event.target.value);
+                        setBulkSuccess("");
+                      }}
+                    />
+                  </label>
+
+                  {bulkParsed.errors.length > 0 ? (
+                    <div className={UI.errorBox}>
+                      <strong>Fix {bulkParsed.errors.length} formatting issue(s):</strong>
+                      <ul className="mt-1.5 list-disc pl-5 text-xs">
+                        {bulkParsed.errors.slice(0, 6).map((msg) => (
+                          <li key={msg}>{msg}</li>
+                        ))}
+                      </ul>
+                    </div>
+                  ) : null}
+
+                  {bulkParsed.items.length > 0 ? (
+                    <div className="grid gap-2 rounded-lg border border-slate-200 bg-slate-50 p-3.5">
+                      <div className="flex items-center justify-between gap-2">
+                        <strong className="text-sm text-[#0e2744]">
+                          Preview: {bulkParsed.items.length} valid question(s) ({bulkParsed.format.toUpperCase()})
+                        </strong>
+                        <span className={UI.kindPill}>Skill: {bulkSkill}</span>
+                      </div>
+                      <div className="overflow-x-auto rounded-lg border border-slate-200 bg-white">
+                        <table className="w-full border-collapse">
+                          <thead>
+                            <tr>
+                              <th className={UI.th}>#</th>
+                              <th className={UI.th}>Type</th>
+                              <th className={UI.th}>Question</th>
+                              <th className={UI.th}>Answer</th>
+                            </tr>
+                          </thead>
+                          <tbody>
+                            {bulkParsed.items.slice(0, 8).map((item, idx) => (
+                              <tr key={`${idx}-${item.prompt.slice(0, 16)}`}>
+                                <td className={`${UI.td} py-2 text-xs`}>{idx + 1}</td>
+                                <td className={`${UI.td} py-2`}>
+                                  <span className={UI.kindPill}>{item.kind}</span>
+                                </td>
+                                <td className={`${UI.td} py-2 text-xs`}>{item.prompt}</td>
+                                <td className={`${UI.td} ${UI.mono} py-2`}>
+                                  {item.answer ? item.answer.toUpperCase() : "Written review"}
+                                </td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      </div>
+                      {bulkParsed.items.length > 8 ? (
+                        <p className="text-xs text-slate-500">Showing first 8 of {bulkParsed.items.length} ready questions.</p>
+                      ) : null}
+                    </div>
+                  ) : null}
+
+                  {bulkError ? <p className={UI.errorBox}>{bulkError}</p> : null}
+
+                  {bulkSuccess ? (
+                    <div className="grid gap-2.5">
+                      <p className={UI.successBox}>{bulkSuccess}</p>
+                      <div className="flex flex-wrap gap-2">
+                        <button type="button" className={UI.btnPrimary} onClick={moveToNextSkillUpload}>
+                          Next skill &amp; upload →
+                        </button>
+                        <button type="button" className={UI.btnSecondary} onClick={() => startNewQuestion(bulkSkill)}>
+                          Create new question
+                        </button>
+                      </div>
+                    </div>
+                  ) : null}
+
+                  <div className="flex flex-wrap items-center gap-2.5 pt-1">
+                    <button
+                      type="submit"
+                      className={UI.btnPrimary}
+                      disabled={bulkBusy || bulkParsed.items.length === 0}
+                    >
+                      {bulkBusy
+                        ? "Uploading..."
+                        : `Upload ${bulkParsed.items.length || ""} Q&A${bulkParsed.items.length === 1 ? "" : "s"} to ${bulkSkill}`}
+                    </button>
+                    {bulkRaw ? (
+                      <button
+                        type="button"
+                        className={UI.btnSecondary}
+                        onClick={() => {
+                          setBulkRaw("");
+                          setBulkError("");
+                        }}
+                      >
+                        Clear
+                      </button>
+                    ) : null}
+                  </div>
+                </form>
+              </section>
+            ) : (
+              <section className={UI.card}>
+                <header className={UI.cardHead}>
+                  <div>
+                    <h2 className={UI.cardTitle}>{creating ? "Create new question" : `Edit question: ${draft.id}`}</h2>
+                    <p className={UI.cardSub}>
+                      {creating
+                        ? "Add a multiple-choice or written prompt directly to a skill."
+                        : "Update skill, prompt text, options, or marked answer key."}
+                    </p>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button type="button" className={UI.btnSecondary} onClick={() => setStudioMode("bulk")}>
+                      Switch to bulk upload
+                    </button>
+                    <span className={pillClass(creating ? "live" : "done")}>{creating ? "New draft" : "Editing"}</span>
+                  </div>
+                </header>
+
+                <form
+                  className="grid min-w-0 gap-4 p-5"
+                  onSubmit={(event) => {
+                    event.preventDefault();
+                    setQuestionError("");
+                    setQuestionSaved("");
+                    const skillVal = draft.skill.trim() || "General";
+                    const body: StaffQuestion = {
+                      ...draft,
+                      skill: skillVal,
+                      id: draft.id.trim(),
+                      options: draft.kind === "written" ? [] : draft.options.filter((option) => option.label.trim()),
+                      answer: draft.kind === "written" ? null : draft.answer,
+                    };
+                    void saveQuestion(body, creating)
+                      .then(() => listStaffQuestions())
+                      .then((next) => {
+                        setQuestions(next);
+                        setCreating(true);
+                        setDraft(makeEmptyQuestion(skillVal));
+                        setQuestionSaved(`Question saved to "${skillVal}".`);
+                      })
+                      .catch((err) =>
+                        setQuestionError(
+                          err instanceof Error ? err.message : "The question was not saved. Check the prompt, options, and answer.",
+                        ),
+                      );
+                  }}
+                >
+                  <div className="grid grid-cols-1 items-end gap-3.5 md:grid-cols-3">
+                    <label className={UI.field}>
+                      <span className={UI.label}>Skill</span>
+                      <select
+                        className={UI.select}
+                        value={allSkills.some((s) => s.toLowerCase() === draft.skill.toLowerCase()) ? draft.skill : ""}
+                        onChange={(event) => setDraft({ ...draft, skill: event.target.value })}
+                      >
+                        {allSkills.map((skill) => (
+                          <option key={skill} value={skill}>{skill}</option>
+                        ))}
+                      </select>
+                    </label>
+                    <label className={UI.field}>
+                      <span className={UI.label}>Question ID (optional if new)</span>
+                      <input
+                        type="text"
+                        className={UI.input}
+                        placeholder="Auto-generated if blank"
+                        value={draft.id}
+                        disabled={!creating}
+                        onChange={(event) => setDraft({ ...draft, id: event.target.value })}
+                      />
+                    </label>
+                    <label className={UI.field}>
+                      <span className={UI.label}>Question kind</span>
+                      <select
+                        className={UI.select}
+                        value={draft.kind}
+                        onChange={(event) => setDraft({ ...draft, kind: event.target.value as StaffQuestion["kind"] })}
+                      >
+                        <option value="choice">Multiple choice</option>
+                        <option value="written">Written response</option>
+                      </select>
+                    </label>
+                  </div>
+
+                  <label className={UI.field}>
+                    <span className={UI.label}>Prompt</span>
+                    <textarea
+                      className={UI.textarea}
+                      placeholder="Write the assessment scenario or question..."
+                      value={draft.prompt}
+                      onChange={(event) => setDraft({ ...draft, prompt: event.target.value })}
+                    />
+                  </label>
+
+                  {draft.kind === "choice" ? (
+                    <div className="grid min-w-0 gap-3.5">
+                      <div className="grid min-w-0 grid-cols-1 gap-3.5 sm:grid-cols-2">
+                        {draft.options.map((option, optionIndex) => (
+                          <label className={UI.field} key={option.id}>
+                            <span className={UI.label}>Option {option.id.toUpperCase()}</span>
+                            <input
+                              type="text"
+                              className={UI.input}
+                              placeholder={`Choice ${option.id.toUpperCase()}`}
+                              value={option.label}
+                              onChange={(event) => {
+                                const options = draft.options.map((item, itemIndex) =>
+                                  itemIndex === optionIndex ? { ...item, label: event.target.value } : item,
+                                );
+                                setDraft({ ...draft, options });
+                              }}
+                            />
+                          </label>
+                        ))}
+                      </div>
+                      <label className={`${UI.field} max-w-56`}>
+                        <span className={UI.label}>Correct answer</span>
+                        <select
+                          className={UI.select}
+                          value={draft.answer ?? "a"}
+                          onChange={(event) => setDraft({ ...draft, answer: event.target.value })}
+                        >
+                          {draft.options.map((option) => (
+                            <option key={option.id} value={option.id}>
+                              Option {option.id.toUpperCase()}
+                            </option>
+                          ))}
+                        </select>
+                      </label>
+                    </div>
+                  ) : null}
+
+                  {questionError ? <p className={UI.errorBox}>{questionError}</p> : null}
+                  {questionSaved ? <p className={UI.successBox}>{questionSaved}</p> : null}
+
+                  <div className="flex flex-wrap items-center gap-2.5 pt-1">
+                    <button type="submit" className={UI.btnPrimary}>
+                      {creating ? "Publish question" : "Save changes"}
+                    </button>
+                    <button type="button" className={UI.btnSecondary} onClick={() => startNewQuestion()}>
+                      Reset form
+                    </button>
+                    {!creating && draft.id ? (
+                      <button
+                        type="button"
+                        className={`${UI.btnDangerOutline} ml-auto`}
+                        onClick={() => {
+                          void deleteQuestion(draft.id)
+                            .then(() => listStaffQuestions())
+                            .then((next) => {
+                              setQuestions(next);
+                              startNewQuestion();
+                              setQuestionSaved("Question removed from bank.");
+                            })
+                            .catch(() => setQuestionError("Could not delete question."));
+                        }}
+                      >
+                        Delete question
+                      </button>
+                    ) : null}
+                  </div>
+                </form>
+              </section>
+            )}
+          </div>
+        </div>
+      ) : null}
+
+      {tab === "invites" ? (
+        <div className="grid grid-cols-1 items-start gap-5 xl:grid-cols-[440px_minmax(0,1fr)]">
+          <section className={UI.card}>
+            <header className={UI.cardHead}>
+              <div>
+                <h2 className={UI.cardTitle}>Create invite link</h2>
+                <p className={UI.cardSub}>Lock a sitting to a profile, skill, and optional ID photo.</p>
+              </div>
             </header>
-            <div className="table-wrap">
-              <table className="pro-table">
+            <form
+              className="grid min-w-0 gap-4 p-5"
+              onSubmit={(event) => {
+                event.preventDefault();
+                setInviteError("");
+                setInviteBusy(true);
+                void createInvite({
+                  candidateName: inviteCandidate.trim() || undefined,
+                  profileId: inviteProfile,
+                  skill: inviteSkill || undefined,
+                  questionCount: inviteQuestionCount.trim() ? Math.max(1, Number(inviteQuestionCount) || 1) : undefined,
+                  refShot: inviteRefShot || undefined,
+                  maxUses: Math.max(1, Number(inviteMaxUses) || 1),
+                  expiresHours: Math.max(1, Number(inviteHours) || 48),
+                })
+                  .then((created) => {
+                    setCreatedInvite(created);
+                    setInviteCandidate("");
+                    setInviteQuestionCount("");
+                    setInviteRefShot("");
+                    return listInvites().then(setInvites);
+                  })
+                  .catch((err) => setInviteError(err instanceof Error ? err.message : "Could not create invite."))
+                  .finally(() => setInviteBusy(false));
+              }}
+            >
+              <div className="grid grid-cols-1 items-end gap-3.5 sm:grid-cols-2">
+                <label className={UI.field}>
+                  <span className={UI.label}>Candidate name (optional)</span>
+                  <input
+                    type="text"
+                    className={UI.input}
+                    placeholder="Any candidate"
+                    value={inviteCandidate}
+                    onChange={(event) => setInviteCandidate(event.target.value)}
+                  />
+                </label>
+                <label className={UI.field}>
+                  <span className={UI.label}>Exam profile</span>
+                  <select className={UI.select} value={inviteProfile} onChange={(event) => setInviteProfile(event.target.value)}>
+                    {PROFILES.map((item) => (
+                      <option key={item.id} value={item.id}>{item.label}</option>
+                    ))}
+                  </select>
+                </label>
+              </div>
+
+              <div className="grid grid-cols-1 items-end gap-3.5 sm:grid-cols-2">
+                <label className={UI.field}>
+                  <span className={UI.label}>Skill focus (optional)</span>
+                  <input
+                    type="text"
+                    list="invite-skill-options"
+                    className={UI.input}
+                    placeholder={`All skills (${questions.length}) or e.g. SQL`}
+                    value={inviteSkill}
+                    onChange={(event) => setInviteSkill(event.target.value)}
+                  />
+                  <datalist id="invite-skill-options">
+                    {allSkills.map((skill) => (
+                      <option key={skill} value={skill}>
+                        {skill} ({skillCounts.get(skill) ?? 0})
+                      </option>
+                    ))}
+                  </datalist>
+                </label>
+                <label className={UI.field}>
+                  <span className={UI.label}>Questions for student</span>
+                  <input
+                    type="number"
+                    min={1}
+                    max={200}
+                    className={UI.input}
+                    placeholder={questionsPerSitting > 0 ? `Default (${questionsPerSitting})` : "All unused"}
+                    value={inviteQuestionCount}
+                    onChange={(event) => setInviteQuestionCount(event.target.value)}
+                  />
+                </label>
+              </div>
+
+              <div className="grid grid-cols-1 items-end gap-3.5 sm:grid-cols-2">
+                <label className={UI.field}>
+                  <span className={UI.label}>Max uses</span>
+                  <input
+                    type="number"
+                    min={1}
+                    max={500}
+                    className={UI.input}
+                    value={inviteMaxUses}
+                    onChange={(event) => setInviteMaxUses(Number(event.target.value))}
+                  />
+                </label>
+                <label className={UI.field}>
+                  <span className={UI.label}>Expires after (hours)</span>
+                  <input
+                    type="number"
+                    min={1}
+                    max={720}
+                    className={UI.input}
+                    value={inviteHours}
+                    onChange={(event) => setInviteHours(Number(event.target.value))}
+                  />
+                </label>
+              </div>
+
+              <label className={UI.field}>
+                <span className={UI.label}>Pre-registered ID photo (optional)</span>
+                <input
+                  type="file"
+                  accept="image/*"
+                  className={UI.file}
+                  onChange={(event) => {
+                    const file = event.target.files?.[0];
+                    if (!file) return;
+                    void resizePhotoFile(file)
+                      .then(setInviteRefShot)
+                      .catch((err) => setInviteError(err instanceof Error ? err.message : "Image load failed."));
+                  }}
+                />
+              </label>
+
+              {inviteRefShot ? (
+                <div className="flex items-center gap-3">
+                  <img
+                    src={inviteRefShot}
+                    alt="Pre-registered ID preview"
+                    className="h-18 w-18 rounded-lg border border-slate-300 bg-[#07121f] object-cover"
+                  />
+                  <button type="button" className={UI.btnSecondary} onClick={() => setInviteRefShot("")}>
+                    Remove photo
+                  </button>
+                </div>
+              ) : null}
+
+              {inviteError ? <p className={UI.errorBox}>{inviteError}</p> : null}
+
+              {createdInvite ? (
+                <div className="grid gap-2.5 rounded-lg border border-emerald-300 bg-emerald-50 p-3.5">
+                  <div>
+                    <span className="text-xs font-semibold text-emerald-800">
+                      Signed assessment link ready ({createdInvite.code})
+                    </span>
+                    <div className="mt-1 break-all font-mono text-xs text-[#0e2744]">
+                      {secureInviteLink(createdInvite)}
+                    </div>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      className={UI.miniPrimary}
+                      onClick={() => void navigator.clipboard?.writeText(secureInviteLink(createdInvite)).catch(() => undefined)}
+                    >
+                      Copy secure link
+                    </button>
+                    <button
+                      type="button"
+                      className={UI.miniSubtle}
+                      onClick={() => void navigator.clipboard?.writeText(createdInvite.code).catch(() => undefined)}
+                    >
+                      Copy code
+                    </button>
+                  </div>
+                </div>
+              ) : null}
+
+              <div className="pt-1">
+                <button type="submit" className={UI.btnPrimary} disabled={inviteBusy}>
+                  {inviteBusy ? "Generating..." : "Generate invite"}
+                </button>
+              </div>
+            </form>
+          </section>
+
+          <section className={UI.card}>
+            <header className={UI.cardHead}>
+              <div>
+                <h2 className={UI.cardTitle}>Issued invites</h2>
+                <p className={UI.cardSub}>{invites.length} active or historical invite codes</p>
+              </div>
+            </header>
+            <div className="overflow-x-auto">
+              <table className="w-full border-collapse">
                 <thead>
                   <tr>
-                    <th>Time</th>
-                    <th>Actor</th>
-                    <th>Action</th>
-                    <th>Target</th>
-                    <th>Details</th>
+                    <th className={UI.th}>Code</th>
+                    <th className={UI.th}>Candidate</th>
+                    <th className={UI.th}>Profile</th>
+                    <th className={UI.th}>Skill</th>
+                    <th className={UI.th}>ID Photo</th>
+                    <th className={UI.th}>Uses</th>
+                    <th className={UI.th}>Expires</th>
+                    <th className={UI.th}>Actions</th>
                   </tr>
                 </thead>
                 <tbody>
-                  {auditLogs.map((entry) => (
-                    <tr key={entry.id}>
-                      <td className="muted-cell">{when(entry.createdAt)}</td>
-                      <td><span className="kind-pill">{entry.actor}</span></td>
-                      <td><strong>{entry.action}</strong></td>
-                      <td className="mono">{entry.targetId || "—"}</td>
-                      <td className="muted-cell">{entry.detail}</td>
+                  {invites.map((inv) => {
+                    const exhausted = Boolean(inv.revoked) || inv.usedCount >= inv.maxUses;
+                    return (
+                      <tr key={inv.code} className="hover:bg-slate-50 transition">
+                        <td className={`${UI.td} ${UI.mono}`}>
+                          <strong className="text-[#0e2744]">{inv.code}</strong>
+                        </td>
+                        <td className={UI.td}>{inv.candidateName ?? "Open"}</td>
+                        <td className={UI.td}>{inv.profileId}</td>
+                        <td className={UI.td}>
+                          <span className={UI.kindPill}>{inv.skill || "All skills"}</span>
+                        </td>
+                        <td className={UI.td}>
+                          {inv.hasRefShot ? <span className={pillClass("done")}>Locked</span> : "Candidate uploads"}
+                        </td>
+                        <td className={UI.td}>
+                          {inv.revoked ? (
+                            <span className={pillClass("danger")}>Revoked</span>
+                          ) : (
+                            `${inv.usedCount} / ${inv.maxUses}`
+                          )}
+                        </td>
+                        <td className={`${UI.td} text-xs text-slate-500 whitespace-nowrap`}>
+                          {inv.expiresAt ? when(inv.expiresAt) : "Never"}
+                        </td>
+                        <td className={UI.td}>
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <button
+                              type="button"
+                              className={UI.miniPrimary}
+                              disabled={exhausted}
+                              onClick={() => void navigator.clipboard?.writeText(secureInviteLink(inv)).catch(() => undefined)}
+                            >
+                              Copy link
+                            </button>
+                            <button
+                              type="button"
+                              className={UI.miniSubtle}
+                              disabled={Boolean(inv.revoked)}
+                              onClick={() => {
+                                void revokeInvite(inv.code)
+                                  .then(() => listInvites().then(setInvites))
+                                  .catch((err) => setInviteError(err instanceof Error ? err.message : "Could not revoke invite."));
+                              }}
+                            >
+                              {inv.revoked ? "Revoked" : "Revoke"}
+                            </button>
+                          </div>
+                        </td>
+                      </tr>
+                    );
+                  })}
+                  {invites.length === 0 ? (
+                    <tr>
+                      <td colSpan={8} className="px-4 py-10 text-center text-sm text-slate-500">
+                        No invites created yet.
+                      </td>
                     </tr>
-                  ))}
-                  {auditLogs.length === 0 ? (
-                    <tr><td colSpan={5} className="empty-row">No audit entries recorded yet.</td></tr>
                   ) : null}
                 </tbody>
               </table>
             </div>
           </section>
-        ) : null}
-      </main>
-    </div>
+        </div>
+      ) : null}
+
+      {tab === "ai-generate" ? (
+        <div className="grid gap-5">
+          <section className={UI.card}>
+            <header className={UI.cardHead}>
+              <div>
+                <h2 className={UI.cardTitle}>Generate Q&amp;As with AI Agent</h2>
+                <p className={UI.cardSub}>
+                  Pre-generate Q&amp;As for any skill (or let candidates trigger generation automatically when a skill is missing).
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-2.5">
+                <span className={pillClass(aiSettings?.anyConfigured ? "live" : "warn")}>
+                  {aiSettings?.anyConfigured ? `AI Ready (${aiProvider})` : "No keys set"}
+                </span>
+                <button type="button" className={UI.btnSecondary} onClick={() => setTab("ai-keys")}>
+                  Configure keys →
+                </button>
+              </div>
+            </header>
+            <form
+              className="grid min-w-0 gap-4 p-5"
+              onSubmit={(event) => {
+                event.preventDefault();
+                setAiGenErr("");
+                setAiGenDone("");
+                const skill = aiGenSkill.trim();
+                if (!skill) return;
+                void adminGenerateQuestions({
+                  skill,
+                  count: Math.max(1, Math.min(50, Number(aiGenCount) || 30)),
+                  provider: aiProvider === "auto" ? undefined : aiProvider,
+                })
+                  .then(setAiGenJob)
+                  .catch((err) => setAiGenErr(err instanceof Error ? err.message : "Could not start AI generation."));
+              }}
+            >
+              <div className="grid grid-cols-1 items-end gap-3.5 md:grid-cols-[minmax(0,1fr)_220px_auto]">
+                <label className={UI.field}>
+                  <span className={UI.label}>Target skill</span>
+                  <input
+                    type="text"
+                    className={UI.input}
+                    placeholder="e.g. SQL, Python, Docker, System Design"
+                    value={aiGenSkill}
+                    onChange={(event) => setAiGenSkill(event.target.value)}
+                  />
+                </label>
+                <label className={UI.field}>
+                  <span className={UI.label}>Questions to generate</span>
+                  <input
+                    type="number"
+                    min={1}
+                    max={50}
+                    className={UI.input}
+                    value={aiGenCount}
+                    onChange={(event) => setAiGenCount(Number(event.target.value))}
+                  />
+                </label>
+                <button
+                  type="submit"
+                  className={`${UI.btnPrimary} h-10`}
+                  disabled={!aiGenSkill.trim() || aiGenJob?.status === "processing"}
+                >
+                  {aiGenJob?.status === "processing" ? "Generating & saving..." : "Generate & Save Q&As"}
+                </button>
+              </div>
+
+              {aiSkillCheck.query ? (
+                <div className="grid gap-1.5 rounded-lg border border-slate-200 bg-slate-50 p-3" role="status">
+                  <p
+                    className={`text-xs font-semibold ${
+                      aiSkillCheck.exists
+                        ? aiSkillCheck.hasReadyQuestions
+                          ? "text-emerald-700"
+                          : "text-amber-700"
+                        : "text-[#0e2744]"
+                    }`}
+                  >
+                    {aiSkillCheck.exactMatch
+                      ? `"${aiSkillCheck.exactMatch.skill}" exists in DB (${aiSkillCheck.exactMatch.count} unused of ${aiSkillCheck.exactMatch.total ?? 0} total).`
+                      : `"${aiSkillCheck.query}" is missing from DB — clicking Generate will create and save Q&As.`}
+                  </p>
+                  {aiSkillCheck.suggestions.length > 0 ? (
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="text-xs font-semibold text-slate-500">
+                        {aiSkillCheck.exactMatch ? "Similar existing skills:" : "Are you searching for this skill?"}
+                      </span>
+                      <div className="flex flex-wrap gap-1.5">
+                        {aiSkillCheck.suggestions.map((item) => (
+                          <button
+                            key={item.skill}
+                            type="button"
+                            className="rounded-full border border-blue-200 bg-blue-50 px-2.5 py-1 text-xs font-semibold text-[#0e2744] hover:bg-[#0e2744] hover:text-white transition"
+                            onClick={() => setAiGenSkill(item.skill)}
+                          >
+                            {item.skill} ({item.count} ready / {item.total ?? 0})
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  ) : null}
+                </div>
+              ) : null}
+
+              {aiGenJob?.status === "processing" ? (
+                <div className="ai-processing-card" role="status">
+                  <div className="ai-spinner" aria-hidden="true" />
+                  <div>
+                    <strong>We are processing “{aiGenJob.skill}”…</strong>
+                    <p>{aiGenJob.message}</p>
+                  </div>
+                </div>
+              ) : null}
+              {aiGenErr ? <p className={UI.errorBox}>{aiGenErr}</p> : null}
+              {aiGenDone ? <p className={UI.successBox}>{aiGenDone}</p> : null}
+            </form>
+          </section>
+
+          <section className={UI.card}>
+            <header className={UI.cardHead}>
+              <div>
+                <h2 className={UI.cardTitle}>Recent AI generation jobs</h2>
+                <p className={UI.cardSub}>Full status, provider, saved count, and detailed notes or error diagnostics.</p>
+              </div>
+              <button
+                type="button"
+                className={UI.btnSecondary}
+                onClick={() => void getAiSettings().then(setAiSettings).catch(() => undefined)}
+              >
+                Refresh jobs
+              </button>
+            </header>
+            <div className="overflow-x-auto">
+              <table className="w-full border-collapse">
+                <thead>
+                  <tr>
+                    <th className={UI.th}>Skill</th>
+                    <th className={UI.th}>Provider</th>
+                    <th className={UI.th}>Status</th>
+                    <th className={UI.th}>Saved</th>
+                    <th className={UI.th}>Note / Error Details</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {(aiSettings?.recentJobs ?? []).map((job) => (
+                    <tr key={job.jobId ?? `${job.skill}-${job.message}`} className="hover:bg-slate-50 transition">
+                      <td className={`${UI.td} whitespace-nowrap`}>
+                        <strong className="font-semibold text-[#0e2744]">{job.skill}</strong>
+                      </td>
+                      <td className={`${UI.td} ${UI.mono} whitespace-nowrap`}>{job.provider || "—"}</td>
+                      <td className={UI.td}>
+                        <span
+                          className={pillClass(
+                            job.status === "completed" ? "live" : job.status === "failed" ? "danger" : "warn",
+                          )}
+                        >
+                          {job.status}
+                        </span>
+                      </td>
+                      <td className={`${UI.td} whitespace-nowrap font-semibold tabular-nums`}>
+                        {job.generatedCount ?? 0}
+                      </td>
+                      <td className={`${UI.td} max-w-2xl break-words text-sm text-slate-600`}>
+                        {job.error || job.message}
+                      </td>
+                    </tr>
+                  ))}
+                  {(aiSettings?.recentJobs ?? []).length === 0 ? (
+                    <tr>
+                      <td colSpan={5} className="px-4 py-10 text-center text-sm text-slate-500">
+                        No AI generation jobs run yet.
+                      </td>
+                    </tr>
+                  ) : null}
+                </tbody>
+              </table>
+            </div>
+          </section>
+        </div>
+      ) : null}
+
+      {tab === "ai-keys" ? (
+        <section className={UI.card}>
+          <header className={UI.cardHead}>
+            <div>
+              <h2 className={UI.cardTitle}>AI Agent keys &amp; providers</h2>
+              <p className={UI.cardSub}>
+                Configure Antigravity, Groq, OpenAI, Gemini, or custom endpoints. Keys are stored safely in backend DB/env.
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-2.5">
+              <span className={pillClass(aiSettings?.anyConfigured ? "live" : "warn")}>
+                {aiSettings?.anyConfigured ? "AI Ready" : "No keys set"}
+              </span>
+              <button type="button" className={UI.btnSecondary} onClick={() => setTab("ai-generate")}>
+                Open generator &amp; jobs →
+              </button>
+            </div>
+          </header>
+          <form
+            className="grid min-w-0 gap-4 p-5"
+            onSubmit={(event) => {
+              event.preventDefault();
+              setAiSettingsMsg("");
+              setAiSettingsErr("");
+              setAiSettingsBusy(true);
+              void updateAiSettings({
+                preferredProvider: aiProvider,
+                defaultCount: Math.max(1, Math.min(50, Number(aiDefaultCount) || 30)),
+                antigravityApiKey: aiKeyDraft.antigravity,
+                antigravityBaseUrl: aiUrlDraft.antigravity,
+                antigravityModel: aiModelDraft.antigravity,
+                groqApiKey: aiKeyDraft.groq,
+                groqModel: aiModelDraft.groq,
+                openaiApiKey: aiKeyDraft.openai,
+                openaiBaseUrl: aiUrlDraft.openai,
+                openaiModel: aiModelDraft.openai,
+                geminiApiKey: aiKeyDraft.gemini,
+                geminiModel: aiModelDraft.gemini,
+                customApiKey: aiKeyDraft.custom,
+                customBaseUrl: aiUrlDraft.custom,
+                customModel: aiModelDraft.custom,
+              })
+                .then((updated) => {
+                  setAiSettings(updated);
+                  setAiKeyDraft({});
+                  setAiSettingsMsg("AI provider keys & defaults saved.");
+                  return getAiSettings().then(setAiSettings);
+                })
+                .catch((err) => setAiSettingsErr(err instanceof Error ? err.message : "Could not save AI settings."))
+                .finally(() => setAiSettingsBusy(false));
+            }}
+          >
+            <div className="grid grid-cols-1 items-end gap-3.5 sm:grid-cols-2">
+              <label className={UI.field}>
+                <span className={UI.label}>Active provider mode</span>
+                <select className={UI.select} value={aiProvider} onChange={(event) => setAiProvider(event.target.value)}>
+                  <option value="auto">Auto (use first working key)</option>
+                  <option value="antigravity">Antigravity</option>
+                  <option value="groq">Groq</option>
+                  <option value="openai">OpenAI</option>
+                  <option value="gemini">Google Gemini</option>
+                  <option value="custom">Custom OpenAI-compatible</option>
+                </select>
+              </label>
+              <label className={UI.field}>
+                <span className={UI.label}>Default Q&amp;As generated per missing skill</span>
+                <input
+                  type="number"
+                  min={1}
+                  max={50}
+                  className={UI.input}
+                  value={aiDefaultCount}
+                  onChange={(event) => setAiDefaultCount(Number(event.target.value))}
+                />
+              </label>
+            </div>
+
+            {(aiSettings?.providers ?? []).map((prov) => (
+              <div key={prov.id} className="grid gap-3 rounded-lg border border-slate-200 bg-slate-50 p-4">
+                <div className="flex items-center justify-between gap-2">
+                  <strong className="text-sm font-bold text-[#0e2744]">{prov.label}</strong>
+                  <span className={pillClass(prov.configured ? "live" : "done")}>
+                    {prov.configured ? `Configured (${prov.maskedKey})` : "Not set"}
+                  </span>
+                </div>
+                <div className="grid grid-cols-[repeat(auto-fit,minmax(200px,1fr))] items-end gap-3">
+                  <label className={UI.field}>
+                    <span className={UI.label}>API key (leave blank to keep current)</span>
+                    <input
+                      type="password"
+                      autoComplete="new-password"
+                      className={UI.input}
+                      placeholder={prov.configured ? `Saved (${prov.maskedKey})` : `Paste ${prov.label} key...`}
+                      value={aiKeyDraft[prov.id] ?? ""}
+                      onChange={(event) =>
+                        setAiKeyDraft((prev) => ({ ...prev, [prov.id]: event.target.value }))
+                      }
+                    />
+                  </label>
+                  <label className={UI.field}>
+                    <span className={UI.label}>Model</span>
+                    <input
+                      type="text"
+                      className={UI.input}
+                      placeholder={prov.model || "Model ID"}
+                      value={aiModelDraft[prov.id] ?? prov.model}
+                      onChange={(event) =>
+                        setAiModelDraft((prev) => ({ ...prev, [prov.id]: event.target.value }))
+                      }
+                    />
+                  </label>
+                  {prov.id === "antigravity" || prov.id === "custom" ? (
+                    <label className={UI.field}>
+                      <span className={UI.label}>Base URL {prov.id === "antigravity" ? "(optional)" : "(required)"}</span>
+                      <input
+                        type="url"
+                        className={UI.input}
+                        placeholder="https://..."
+                        value={aiUrlDraft[prov.id] ?? prov.baseUrl}
+                        onChange={(event) =>
+                          setAiUrlDraft((prev) => ({ ...prev, [prov.id]: event.target.value }))
+                        }
+                      />
+                    </label>
+                  ) : null}
+                </div>
+              </div>
+            ))}
+
+            {aiSettingsErr ? <p className={UI.errorBox}>{aiSettingsErr}</p> : null}
+            {aiSettingsMsg ? <p className={UI.successBox}>{aiSettingsMsg}</p> : null}
+            <div className="pt-1">
+              <button type="submit" className={UI.btnPrimary} disabled={aiSettingsBusy}>
+                {aiSettingsBusy ? "Saving..." : "Save AI agent settings"}
+              </button>
+            </div>
+          </form>
+        </section>
+      ) : null}
+
+      {tab === "idchecks" ? <IdCheckQueue /> : null}
+
+      {tab === "audit" ? (
+        <section className={UI.card}>
+          <header className={UI.cardHead}>
+            <div>
+              <h2 className={UI.cardTitle}>Immutable staff audit log</h2>
+              <p className={UI.cardSub}>
+                Records every login, question edit, invite creation, proctor action, and CSV export.
+              </p>
+            </div>
+            <button
+              type="button"
+              className={UI.btnSecondary}
+              onClick={() => void listAuditLogs().then(setAuditLogs).catch(() => undefined)}
+            >
+              Refresh log
+            </button>
+          </header>
+          <div className="overflow-x-auto">
+            <table className="w-full border-collapse">
+              <thead>
+                <tr>
+                  <th className={UI.th}>Time</th>
+                  <th className={UI.th}>Actor</th>
+                  <th className={UI.th}>Action</th>
+                  <th className={UI.th}>Target</th>
+                  <th className={UI.th}>Details</th>
+                </tr>
+              </thead>
+              <tbody>
+                {auditLogs.map((entry) => (
+                  <tr key={entry.id} className="hover:bg-slate-50 transition">
+                    <td className={`${UI.td} text-xs text-slate-500 whitespace-nowrap`}>{when(entry.createdAt)}</td>
+                    <td className={UI.td}>
+                      <span className={UI.kindPill}>{entry.actor}</span>
+                    </td>
+                    <td className={UI.td}>
+                      <strong className="font-semibold text-[#0e2744]">{entry.action}</strong>
+                    </td>
+                    <td className={`${UI.td} ${UI.mono}`}>{entry.targetId || "—"}</td>
+                    <td className={`${UI.td} text-xs text-slate-600`}>{entry.detail}</td>
+                  </tr>
+                ))}
+                {auditLogs.length === 0 ? (
+                  <tr>
+                    <td colSpan={5} className="px-4 py-10 text-center text-sm text-slate-500">
+                      No audit entries recorded yet.
+                    </td>
+                  </tr>
+                ) : null}
+              </tbody>
+            </table>
+          </div>
+        </section>
+      ) : null}
+    </DashboardLayout>
   );
 }

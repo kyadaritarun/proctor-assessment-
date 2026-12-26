@@ -1,3 +1,5 @@
+import hashlib
+import hmac
 import json
 import os
 import tempfile
@@ -53,6 +55,132 @@ class ClockAndSecurityTests(unittest.TestCase):
             self.assertTrue(encrypted.startswith("enc:"))
         self.assertEqual(backend_app.decrypt_shot(encrypted), sample)
         self.assertEqual(backend_app.decrypt_shot(sample), sample)
+
+    def test_multifernet_and_locked_encrypted_shots(self) -> None:
+        from cryptography.fernet import Fernet
+
+        sample = "data:image/jpeg;base64,/9j/4AAQSkZJRg=="
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            old_db = backend_app.DB_PATH
+            old_force = backend_app.FORCE_SQLITE
+            old_key_path = backend_app.KEY_PATH
+            old_cipher = backend_app._CIPHER
+            old_enc = backend_app.ENCRYPT_SNAPSHOTS
+            old_req_id = backend_app.REQUIRE_ID_CHECK
+            old_rep = backend_app.AUTO_REPLENISH_AI
+            old_env_key = os.environ.get("PROCTOR_STORAGE_ENCRYPTION_KEY")
+
+            legacy_key = Fernet.generate_key()
+            shared_key = Fernet.generate_key()
+            foreign_key = Fernet.generate_key()
+            key_file = Path(tmp) / ".snapshot.key"
+            key_file.write_bytes(legacy_key)
+
+            backend_app.DB_PATH = Path(tmp) / "enc.sqlite"
+            backend_app.FORCE_SQLITE = True
+            backend_app.KEY_PATH = key_file
+            backend_app.ENCRYPT_SNAPSHOTS = True
+            backend_app.REQUIRE_ID_CHECK = False
+            backend_app.AUTO_REPLENISH_AI = False
+            os.environ["PROCTOR_STORAGE_ENCRYPTION_KEY"] = shared_key.decode("ascii")
+            try:
+                cipher = backend_app._build_fernet()
+                self.assertIsNotNone(cipher)
+                backend_app._CIPHER = cipher
+
+                # Legacy .snapshot.key ciphertext still decrypts via MultiFernet fallback
+                legacy_enc = "enc:" + Fernet(legacy_key).encrypt(sample.encode("utf-8")).decode("ascii")
+                self.assertEqual(backend_app.decrypt_shot(legacy_enc), sample)
+
+                # New cipher encrypts with the primary shared PROCTOR_STORAGE_ENCRYPTION_KEY
+                fresh_enc = backend_app.encrypt_shot(sample)
+                self.assertIsNotNone(fresh_enc)
+                assert fresh_enc is not None
+                self.assertTrue(fresh_enc.startswith("enc:"))
+                self.assertEqual(Fernet(shared_key).decrypt(fresh_enc[4:].encode("ascii")).decode("utf-8"), sample)
+
+                backend_app.init_db()
+                with TestClient(backend_app.app) as client:
+                    admin_login = client.post(
+                        "/api/auth/login",
+                        json={"password": backend_app.ADMIN_PASSWORD, "portal": "admin"},
+                    )
+                    self.assertEqual(admin_login.status_code, 200)
+                    admin_headers = {"Authorization": f"Bearer {admin_login.json()['token']}"}
+
+                    proctor_login = client.post(
+                        "/api/auth/login",
+                        json={"password": backend_app.CONSOLE_PASSWORD, "portal": "proctor"},
+                    )
+                    self.assertEqual(proctor_login.status_code, 200)
+                    proctor_headers = {"Authorization": f"Bearer {proctor_login.json()['token']}"}
+
+                    client.put("/api/admin/settings", headers=admin_headers, json={"questionsPerSitting": 1})
+                    client.post(
+                        "/api/admin/questions/bulk",
+                        headers=admin_headers,
+                        json={
+                            "skill": "Security",
+                            "items": [
+                                {
+                                    "kind": "choice",
+                                    "prompt": "Key check?",
+                                    "options": [{"id": "a", "label": "Yes"}, {"id": "b", "label": "No"}],
+                                    "answer": "a",
+                                }
+                            ],
+                        },
+                    )
+                    created = client.post(
+                        "/api/attempts",
+                        json={
+                            "candidateName": "Cipher Tester",
+                            "profileId": "hiring",
+                            "skill": "Security",
+                            "examTitle": "Security Check",
+                            "durationMs": 600_000,
+                        },
+                    )
+                    self.assertEqual(created.status_code, 200)
+                    attempt_id = created.json()["id"]
+
+                    conn = backend_app.connect()
+                    conn.execute(
+                        "UPDATE attempts SET live_face_shot = ?, live_room_shot = ?, live_at = ? WHERE id = ?",
+                        (fresh_enc, legacy_enc, backend_app.now_utc().isoformat(), attempt_id),
+                    )
+                    conn.commit()
+                    conn.close()
+
+                    unlocked = client.get(f"/api/attempts/{attempt_id}", headers=proctor_headers)
+                    self.assertEqual(unlocked.status_code, 200)
+                    self.assertFalse(unlocked.json()["encryptedShotsLocked"])
+                    self.assertEqual(unlocked.json()["liveFaceShot"], sample)
+                    self.assertEqual(unlocked.json()["liveRoomShot"], sample)
+
+                    foreign_enc = "enc:" + Fernet(foreign_key).encrypt(sample.encode("utf-8")).decode("ascii")
+                    conn = backend_app.connect()
+                    conn.execute("UPDATE attempts SET live_face_shot = ? WHERE id = ?", (foreign_enc, attempt_id))
+                    conn.commit()
+                    conn.close()
+
+                    locked = client.get(f"/api/attempts/{attempt_id}", headers=proctor_headers)
+                    self.assertEqual(locked.status_code, 200)
+                    self.assertTrue(locked.json()["encryptedShotsLocked"])
+                    self.assertIsNone(locked.json()["liveFaceShot"])
+                    self.assertEqual(locked.json()["liveRoomShot"], sample)
+            finally:
+                backend_app.DB_PATH = old_db
+                backend_app.FORCE_SQLITE = old_force
+                backend_app.KEY_PATH = old_key_path
+                backend_app._CIPHER = old_cipher
+                backend_app.ENCRYPT_SNAPSHOTS = old_enc
+                backend_app.REQUIRE_ID_CHECK = old_req_id
+                backend_app.AUTO_REPLENISH_AI = old_rep
+                if old_env_key is None:
+                    os.environ.pop("PROCTOR_STORAGE_ENCRYPTION_KEY", None)
+                else:
+                    os.environ["PROCTOR_STORAGE_ENCRYPTION_KEY"] = old_env_key
 
     def test_end_to_end_tokens_invites_commands_grading_and_audit(self) -> None:
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
@@ -1518,6 +1646,826 @@ class ClockAndSecurityTests(unittest.TestCase):
                     self.assertFalse(resumed.json()["pausedByHeartbeat"])
             finally:
                 backend_app.HEARTBEAT_STALE_SEC = old_stale
+                backend_app.DB_PATH = old_db
+                backend_app.FORCE_SQLITE = old_force
+
+
+class SecurityHardeningTests(unittest.TestCase):
+    def setUp(self) -> None:
+        backend_app._login_attempts.clear()
+        backend_app.RATE_LIMITER._hits.clear()
+
+    def test_signed_invite_verify_tamper_revoke_prepare_and_practice_block(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            old_db = backend_app.DB_PATH
+            old_force = backend_app.FORCE_SQLITE
+            old_req_inv = backend_app.REQUIRE_INVITE
+            old_req_id = backend_app.REQUIRE_ID_CHECK
+            old_rep = backend_app.AUTO_REPLENISH_AI
+            backend_app.DB_PATH = Path(tmp) / "sec_inv.sqlite"
+            backend_app.FORCE_SQLITE = True
+            backend_app.REQUIRE_INVITE = True
+            backend_app.REQUIRE_ID_CHECK = False
+            backend_app.AUTO_REPLENISH_AI = False
+            try:
+                backend_app.init_db()
+                with TestClient(backend_app.app) as client:
+                    login = client.post("/api/auth/login", json={"password": backend_app.STAFF_PASSWORD, "portal": "admin"})
+                    admin_hdr = {"Authorization": f"Bearer {login.json()['token']}"}
+                    client.put("/api/admin/settings", headers=admin_hdr, json={"questionsPerSitting": 1})
+                    client.post(
+                        "/api/admin/questions/bulk",
+                        headers=admin_hdr,
+                        json={
+                            "skill": "Security",
+                            "items": [
+                                {
+                                    "kind": "choice",
+                                    "prompt": "Signed link check?",
+                                    "options": [{"id": "a", "label": "Yes"}, {"id": "b", "label": "No"}],
+                                    "answer": "a",
+                                }
+                            ],
+                        },
+                    )
+                    inv1 = client.post(
+                        "/api/admin/invites",
+                        headers=admin_hdr,
+                        json={"profileId": "hiring", "skill": "Security", "maxUses": 1, "expiresHours": 24},
+                    )
+                    self.assertEqual(inv1.status_code, 200)
+                    data1 = inv1.json()
+                    self.assertTrue(data1["code"].startswith("PA-"))
+                    self.assertGreaterEqual(len(data1["code"]), 14)
+                    self.assertTrue(data1["inviteToken"].startswith("INV1."))
+
+                    verified = client.post("/api/invites/verify", json={"code": data1["inviteToken"]})
+                    self.assertEqual(verified.status_code, 200)
+                    self.assertEqual(verified.json()["code"], data1["code"])
+                    self.assertEqual(verified.headers.get("x-frame-options"), "DENY")
+                    self.assertEqual(verified.headers.get("referrer-policy"), "no-referrer")
+
+                    tampered = data1["inviteToken"][:-1] + ("A" if data1["inviteToken"][-1] != "A" else "B")
+                    self.assertEqual(client.post("/api/invites/verify", json={"code": tampered}).status_code, 403)
+
+                    blocked_prep = client.post("/api/skills/prepare", json={"skill": "Security", "needed": 1})
+                    self.assertEqual(blocked_prep.status_code, 403)
+                    ok_prep = client.post(
+                        "/api/skills/prepare",
+                        json={"skill": "Security", "needed": 1, "inviteCode": data1["inviteToken"]},
+                    )
+                    self.assertEqual(ok_prep.status_code, 200)
+
+                    practice_blocked = client.post(
+                        "/api/attempts",
+                        json={
+                            "candidateName": "Bypass Try",
+                            "profileId": "practice",
+                            "examTitle": "Security",
+                            "durationMs": 600_000,
+                            "inviteCode": data1["inviteToken"],
+                        },
+                    )
+                    self.assertEqual(practice_blocked.status_code, 403)
+
+                    started = client.post(
+                        "/api/attempts",
+                        json={
+                            "candidateName": "Honest Candidate",
+                            "profileId": "hiring",
+                            "examTitle": "Security",
+                            "durationMs": 1_200_000,
+                            "inviteCode": data1["inviteToken"],
+                        },
+                    )
+                    self.assertEqual(started.status_code, 200)
+
+                    reused = client.post("/api/invites/verify", json={"code": data1["inviteToken"]})
+                    self.assertEqual(reused.status_code, 409)
+
+                    inv2 = client.post(
+                        "/api/admin/invites",
+                        headers=admin_hdr,
+                        json={"profileId": "hiring", "skill": "Security", "maxUses": 1, "expiresHours": 24},
+                    ).json()
+                    rev = client.post(f"/api/admin/invites/{inv2['code']}/revoke", headers=admin_hdr)
+                    self.assertEqual(rev.status_code, 200)
+                    self.assertTrue(rev.json()["revoked"])
+                    self.assertEqual(client.post("/api/invites/verify", json={"code": inv2["inviteToken"]}).status_code, 410)
+            finally:
+                backend_app.AUTO_REPLENISH_AI = old_rep
+                backend_app.REQUIRE_INVITE = old_req_inv
+                backend_app.REQUIRE_ID_CHECK = old_req_id
+                backend_app.DB_PATH = old_db
+                backend_app.FORCE_SQLITE = old_force
+
+    def test_invite_rate_limiter_blocks_brute_force_per_forwarded_ip(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            old_db = backend_app.DB_PATH
+            old_force = backend_app.FORCE_SQLITE
+            backend_app.DB_PATH = Path(tmp) / "sec_rate.sqlite"
+            backend_app.FORCE_SQLITE = True
+            try:
+                backend_app.init_db()
+                async def loopback_app(scope, receive, send):  # type: ignore[no-untyped-def]
+                    if scope.get("type") == "http":
+                        scope = {**scope, "client": ("127.0.0.1", 50000)}
+                    await backend_app.app(scope, receive, send)
+
+                with TestClient(loopback_app) as client:  # type: ignore[arg-type]
+                    for i in range(20):
+                        res = client.post(
+                            "/api/invites/verify",
+                            json={"code": f"PA-0000-{i:04X}"},
+                            headers={"X-Real-IP": "203.0.113.55"},
+                        )
+                        self.assertEqual(res.status_code, 404)
+                    throttled = client.post(
+                        "/api/invites/verify",
+                        json={"code": "PA-0000-FFFF"},
+                        headers={"X-Real-IP": "203.0.113.55"},
+                    )
+                    self.assertEqual(throttled.status_code, 429)
+                    other_ip = client.post(
+                        "/api/invites/verify",
+                        json={"code": "PA-0000-FFFF"},
+                        headers={"X-Real-IP": "203.0.113.56"},
+                    )
+                    self.assertEqual(other_ip.status_code, 404)
+
+                # Untrusted direct internet peer cannot spoof X-Real-IP
+                with TestClient(backend_app.app) as raw_client:
+                    for i in range(20):
+                        raw_client.post(
+                            "/api/invites/verify",
+                            json={"code": f"PA-9999-{i:04X}"},
+                            headers={"X-Real-IP": f"198.51.100.{i + 1}"},
+                        )
+                    spoofed_limit = raw_client.post(
+                        "/api/invites/verify",
+                        json={"code": "PA-9999-FFFF"},
+                        headers={"X-Real-IP": "198.51.100.250"},
+                    )
+                    self.assertEqual(spoofed_limit.status_code, 429)
+            finally:
+                backend_app.DB_PATH = old_db
+                backend_app.FORCE_SQLITE = old_force
+
+    def test_token_guards_and_strict_onboarding_prevent_skipping_and_replay(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            old_db = backend_app.DB_PATH
+            old_force = backend_app.FORCE_SQLITE
+            old_req_id = backend_app.REQUIRE_ID_CHECK
+            old_strict_onb = backend_app.STRICT_ONBOARDING
+            old_rep = backend_app.AUTO_REPLENISH_AI
+            old_analyze = backend_app.id_proof.analyze_id_proof
+            backend_app.DB_PATH = Path(tmp) / "sec_onb.sqlite"
+            backend_app.FORCE_SQLITE = True
+            backend_app.REQUIRE_ID_CHECK = True
+            backend_app.STRICT_ONBOARDING = True
+            backend_app.AUTO_REPLENISH_AI = False
+            backend_app.id_proof.analyze_id_proof = lambda _shot, _overrides=None: {
+                "ok": True,
+                "documentType": "pan",
+                "message": "PAN card accepted.",
+            }
+            try:
+                backend_app.init_db()
+                with TestClient(backend_app.app) as client:
+                    login = client.post("/api/auth/login", json={"password": backend_app.STAFF_PASSWORD, "portal": "admin"})
+                    admin_hdr = {"Authorization": f"Bearer {login.json()['token']}"}
+                    client.put("/api/admin/settings", headers=admin_hdr, json={"questionsPerSitting": 1})
+                    client.post(
+                        "/api/admin/questions/bulk",
+                        headers=admin_hdr,
+                        json={
+                            "skill": "Onboarding",
+                            "items": [
+                                {
+                                    "kind": "choice",
+                                    "prompt": "Gate q1?",
+                                    "options": [{"id": "a", "label": "Yes"}, {"id": "b", "label": "No"}],
+                                    "answer": "a",
+                                },
+                                {
+                                    "kind": "choice",
+                                    "prompt": "Gate q2?",
+                                    "options": [{"id": "a", "label": "Yes"}, {"id": "b", "label": "No"}],
+                                    "answer": "a",
+                                },
+                            ],
+                        },
+                    )
+                    id_res = client.post(
+                        "/api/id-checks",
+                        json={"candidateName": "Alice Gate", "idShot": "data:image/jpeg;base64,/9j/4AAQSkZJRg=="},
+                    )
+                    self.assertEqual(id_res.status_code, 200)
+                    check_id = id_res.json()["id"]
+                    check_tok = id_res.json()["checkToken"]
+
+                    self.assertEqual(client.get(f"/api/id-checks/{check_id}").status_code, 401)
+                    self.assertEqual(
+                        client.get(f"/api/id-checks/{check_id}", headers={"X-Check-Token": check_tok}).status_code,
+                        200,
+                    )
+
+                    room_res = client.post("/api/room-sessions").json()
+                    room_id = room_res["id"]
+                    room_tok = room_res["token"]
+                    self.assertEqual(client.get(f"/api/room-sessions/{room_id}").status_code, 401)
+                    self.assertEqual(
+                        client.get(f"/api/room-sessions/{room_id}", headers={"X-Room-Token": room_tok}).status_code,
+                        200,
+                    )
+
+                    skipped = client.post(
+                        "/api/attempts",
+                        json={
+                            "candidateName": "Alice Gate",
+                            "profileId": "hiring",
+                            "skill": "Onboarding",
+                            "examTitle": "Gate",
+                            "durationMs": 1_200_000,
+                            "idCheckId": check_id,
+                            "roomSessionId": room_id,
+                        },
+                    )
+                    self.assertEqual(skipped.status_code, 403)
+
+                    unmatched = client.post(
+                        "/api/onboarding/attest",
+                        json={
+                            "candidateName": "Alice Gate",
+                            "profileId": "hiring",
+                            "idCheckId": check_id,
+                            "checkToken": check_tok,
+                            "roomSessionId": room_id,
+                            "roomToken": room_tok,
+                            "faceMatched": False,
+                        },
+                    )
+                    self.assertEqual(unmatched.status_code, 403)
+
+                    attested = client.post(
+                        "/api/onboarding/attest",
+                        json={
+                            "candidateName": "Alice Gate",
+                            "profileId": "hiring",
+                            "idCheckId": check_id,
+                            "checkToken": check_tok,
+                            "roomSessionId": room_id,
+                            "roomToken": room_tok,
+                            "faceMatched": True,
+                        },
+                    )
+                    self.assertEqual(attested.status_code, 200)
+                    onb_tok = attested.json()["onboardingToken"]
+
+                    created = client.post(
+                        "/api/attempts",
+                        json={
+                            "candidateName": "Alice Gate",
+                            "profileId": "hiring",
+                            "skill": "Onboarding",
+                            "examTitle": "Gate",
+                            "durationMs": 1_200_000,
+                            "idCheckId": check_id,
+                            "roomSessionId": room_id,
+                            "onboardingToken": onb_tok,
+                        },
+                    )
+                    self.assertEqual(created.status_code, 200)
+                    self.assertEqual(created.json()["idCheckId"], check_id)
+
+                    lookup = client.get(f"/api/staff/id-checks?q={check_id}", headers=admin_hdr)
+                    self.assertEqual(lookup.status_code, 200)
+                    self.assertEqual(len(lookup.json()), 1)
+                    self.assertEqual(lookup.json()[0]["candidateName"], "Alice Gate")
+                    self.assertEqual(lookup.json()[0]["attemptId"], created.json()["id"])
+
+                    # Mismatched idCheckId with stolen ONB1 token returns 403
+                    id_res2 = client.post(
+                        "/api/id-checks",
+                        json={"candidateName": "Alice Gate", "idShot": "data:image/jpeg;base64,/9j/4AAQSkZJRg=="},
+                    ).json()
+                    mismatched_onb = client.post(
+                        "/api/attempts",
+                        json={
+                            "candidateName": "Alice Gate",
+                            "profileId": "hiring",
+                            "skill": "Onboarding",
+                            "examTitle": "Gate",
+                            "durationMs": 1_200_000,
+                            "idCheckId": id_res2["id"],
+                            "onboardingToken": onb_tok,
+                        },
+                    )
+                    self.assertEqual(mismatched_onb.status_code, 403)
+
+                    # Reusing the same idCheckId fails with 409
+                    reused_id = client.post(
+                        "/api/attempts",
+                        json={
+                            "candidateName": "Alice Gate",
+                            "profileId": "hiring",
+                            "skill": "Onboarding",
+                            "examTitle": "Gate",
+                            "durationMs": 1_200_000,
+                            "idCheckId": check_id,
+                            "onboardingToken": onb_tok,
+                        },
+                    )
+                    self.assertEqual(reused_id.status_code, 409)
+
+                    # Replaying a single-use ONB1 nonce twice fails with 409
+                    backend_app.REQUIRE_ID_CHECK = False
+                    onb_no_id = client.post(
+                        "/api/onboarding/attest",
+                        json={"candidateName": "Nonce User", "profileId": "hiring", "faceMatched": True},
+                    ).json()["onboardingToken"]
+                    first_use = client.post(
+                        "/api/attempts",
+                        json={
+                            "candidateName": "Nonce User",
+                            "profileId": "hiring",
+                            "skill": "Onboarding",
+                            "examTitle": "Gate",
+                            "durationMs": 1_200_000,
+                            "onboardingToken": onb_no_id,
+                        },
+                    )
+                    self.assertEqual(first_use.status_code, 200)
+                    replay_onb = client.post(
+                        "/api/attempts",
+                        json={
+                            "candidateName": "Nonce User",
+                            "profileId": "hiring",
+                            "skill": "Onboarding",
+                            "examTitle": "Gate",
+                            "durationMs": 1_200_000,
+                            "onboardingToken": onb_no_id,
+                        },
+                    )
+                    self.assertEqual(replay_onb.status_code, 409)
+            finally:
+                backend_app.AUTO_REPLENISH_AI = old_rep
+                backend_app.id_proof.analyze_id_proof = old_analyze
+                backend_app.REQUIRE_ID_CHECK = old_req_id
+                backend_app.STRICT_ONBOARDING = old_strict_onb
+                backend_app.DB_PATH = old_db
+                backend_app.FORCE_SQLITE = old_force
+
+    def test_desktop_hmac_attestation_and_user_agent_binding(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            old_db = backend_app.DB_PATH
+            old_force = backend_app.FORCE_SQLITE
+            old_req_desk = backend_app.REQUIRE_DESKTOP
+            old_req_id = backend_app.REQUIRE_ID_CHECK
+            old_secret = backend_app.DESKTOP_HMAC_SECRET
+            old_rep = backend_app.AUTO_REPLENISH_AI
+            backend_app.DB_PATH = Path(tmp) / "sec_hmac.sqlite"
+            backend_app.FORCE_SQLITE = True
+            backend_app.REQUIRE_DESKTOP = True
+            backend_app.REQUIRE_ID_CHECK = False
+            backend_app.DESKTOP_HMAC_SECRET = "desktop-test-hmac-secret"
+            backend_app.AUTO_REPLENISH_AI = False
+            try:
+                backend_app.init_db()
+                with TestClient(backend_app.app) as client:
+                    login = client.post("/api/auth/login", json={"password": backend_app.STAFF_PASSWORD, "portal": "admin"})
+                    admin_hdr = {"Authorization": f"Bearer {login.json()['token']}"}
+                    client.put("/api/admin/settings", headers=admin_hdr, json={"questionsPerSitting": 1})
+                    client.post(
+                        "/api/admin/questions/bulk",
+                        headers=admin_hdr,
+                        json={
+                            "skill": "Desktop",
+                            "items": [
+                                {
+                                    "kind": "choice",
+                                    "prompt": "Signed app?",
+                                    "options": [{"id": "a", "label": "Yes"}, {"id": "b", "label": "No"}],
+                                    "answer": "a",
+                                }
+                            ],
+                        },
+                    )
+                    spoofed = client.post(
+                        "/api/attempts",
+                        headers={"X-Proctor-Client": "desktop/1.0"},
+                        json={
+                            "candidateName": "Desktop Cand",
+                            "profileId": "hiring",
+                            "skill": "Desktop",
+                            "examTitle": "Desk",
+                            "durationMs": 1_200_000,
+                        },
+                    )
+                    self.assertEqual(spoofed.status_code, 403)
+
+                    ts = str(int(time.time()))
+                    client_hdr = "desktop/1.0.0"
+                    msg = f"{client_hdr}|{ts}|POST|/api/attempts".encode("utf-8")
+                    sig = hmac.new(backend_app.DESKTOP_HMAC_SECRET.encode("utf-8"), msg, hashlib.sha256).hexdigest()
+                    created = client.post(
+                        "/api/attempts",
+                        headers={
+                            "X-Proctor-Client": client_hdr,
+                            "X-Proctor-Client-Ts": ts,
+                            "X-Proctor-Client-Sig": sig,
+                            "User-Agent": "ProctorApp/1.0",
+                        },
+                        json={
+                            "candidateName": "Desktop Cand",
+                            "profileId": "hiring",
+                            "skill": "Desktop",
+                            "examTitle": "Desk",
+                            "durationMs": 1_200_000,
+                        },
+                    )
+                    self.assertEqual(created.status_code, 200)
+                    attempt_id = created.json()["id"]
+                    cand_tok = created.json()["candidateToken"]
+
+                    stolen = client.get(
+                        f"/api/attempts/{attempt_id}",
+                        headers={"X-Candidate-Token": cand_tok, "User-Agent": "EvilBrowser/99.0"},
+                    )
+                    self.assertEqual(stolen.status_code, 401)
+                    legit = client.get(
+                        f"/api/attempts/{attempt_id}",
+                        headers={"X-Candidate-Token": cand_tok, "User-Agent": "ProctorApp/1.0"},
+                    )
+                    self.assertEqual(legit.status_code, 200)
+            finally:
+                backend_app.AUTO_REPLENISH_AI = old_rep
+                backend_app.DESKTOP_HMAC_SECRET = old_secret
+                backend_app.REQUIRE_DESKTOP = old_req_desk
+                backend_app.REQUIRE_ID_CHECK = old_req_id
+                backend_app.DB_PATH = old_db
+                backend_app.FORCE_SQLITE = old_force
+
+    def test_offline_grace_cap_and_server_strike_auto_pause(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            old_db = backend_app.DB_PATH
+            old_force = backend_app.FORCE_SQLITE
+            old_req_id = backend_app.REQUIRE_ID_CHECK
+            old_stale = backend_app.HEARTBEAT_STALE_SEC
+            old_grace = backend_app.MAX_OFFLINE_GRACE_MS
+            old_rep = backend_app.AUTO_REPLENISH_AI
+            backend_app.DB_PATH = Path(tmp) / "sec_grace.sqlite"
+            backend_app.FORCE_SQLITE = True
+            backend_app.REQUIRE_ID_CHECK = False
+            backend_app.HEARTBEAT_STALE_SEC = 1
+            backend_app.MAX_OFFLINE_GRACE_MS = 3_000
+            backend_app.AUTO_REPLENISH_AI = False
+            try:
+                backend_app.init_db()
+                with TestClient(backend_app.app) as client:
+                    login = client.post("/api/auth/login", json={"password": backend_app.STAFF_PASSWORD, "portal": "admin"})
+                    admin_hdr = {"Authorization": f"Bearer {login.json()['token']}"}
+                    client.put("/api/admin/settings", headers=admin_hdr, json={"questionsPerSitting": 1})
+                    client.post(
+                        "/api/admin/questions/bulk",
+                        headers=admin_hdr,
+                        json={
+                            "skill": "Strikes",
+                            "items": [
+                                {
+                                    "kind": "choice",
+                                    "prompt": "Strike q?",
+                                    "options": [{"id": "a", "label": "Yes"}, {"id": "b", "label": "No"}],
+                                    "answer": "a",
+                                }
+                            ],
+                        },
+                    )
+                    created = client.post(
+                        "/api/attempts",
+                        json={
+                            "candidateName": "Strike User",
+                            "profileId": "licensure",
+                            "skill": "Strikes",
+                            "examTitle": "Licensure",
+                            "durationMs": 1_800_000,
+                        },
+                    )
+                    self.assertEqual(created.status_code, 200)
+                    attempt_id = created.json()["id"]
+                    tok = created.json()["candidateToken"]
+
+                    conn = backend_app.connect()
+                    old_lost = (backend_app.now_utc() - timedelta(seconds=10)).isoformat()
+                    conn.execute(
+                        "UPDATE attempts SET heartbeat_lost_at = ? WHERE id = ?",
+                        (old_lost, attempt_id),
+                    )
+                    conn.commit()
+                    conn.close()
+
+                    hb = client.post(f"/api/attempts/{attempt_id}/heartbeat", headers={"X-Candidate-Token": tok})
+                    self.assertEqual(hb.status_code, 200)
+                    self.assertLessEqual(hb.json()["extraMs"], 3_000)
+
+                    for i in range(3):
+                        ev = client.post(
+                            f"/api/attempts/{attempt_id}/events",
+                            headers={"X-Candidate-Token": tok},
+                            json={
+                                "id": f"flag-{i}",
+                                "signal": "left_exam",
+                                "level": "flag",
+                                "message": "Left exam tab.",
+                                "detail": "Candidate switched window.",
+                                "at": float(i * 1000),
+                                "wall": int(time.time() * 1000) + i,
+                            },
+                        )
+                        self.assertEqual(ev.status_code, 200)
+                    self.assertTrue(ev.json()["pausedByProctor"])
+
+                    ans_blocked = client.put(
+                        f"/api/attempts/{attempt_id}/answers",
+                        headers={"X-Candidate-Token": tok},
+                        json={"answers": {}},
+                    )
+                    self.assertEqual(ans_blocked.status_code, 409)
+            finally:
+                backend_app.AUTO_REPLENISH_AI = old_rep
+                backend_app.MAX_OFFLINE_GRACE_MS = old_grace
+                backend_app.HEARTBEAT_STALE_SEC = old_stale
+                backend_app.REQUIRE_ID_CHECK = old_req_id
+                backend_app.DB_PATH = old_db
+                backend_app.FORCE_SQLITE = old_force
+
+    def test_list_attempts_lightweight_summary_and_batch_expiry(self) -> None:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            old_db = backend_app.DB_PATH
+            old_force = backend_app.FORCE_SQLITE
+            old_req_id = backend_app.REQUIRE_ID_CHECK
+            old_rep = backend_app.AUTO_REPLENISH_AI
+            backend_app.DB_PATH = Path(tmp) / "summary_perf.sqlite"
+            backend_app.FORCE_SQLITE = True
+            backend_app.REQUIRE_ID_CHECK = False
+            backend_app.AUTO_REPLENISH_AI = False
+            try:
+                backend_app.init_db()
+                with TestClient(backend_app.app) as client:
+                    admin_tok = client.post(
+                        "/api/auth/login",
+                        json={"password": backend_app.ADMIN_PASSWORD, "portal": "admin"},
+                    ).json()["token"]
+                    proctor_tok = client.post(
+                        "/api/auth/login",
+                        json={"password": backend_app.CONSOLE_PASSWORD, "portal": "proctor"},
+                    ).json()["token"]
+                    admin_hdr = {"Authorization": f"Bearer {admin_tok}"}
+                    proctor_hdr = {"Authorization": f"Bearer {proctor_tok}"}
+
+                    client.put("/api/admin/settings", headers=admin_hdr, json={"questionsPerSitting": 3})
+                    client.post(
+                        "/api/admin/questions/bulk",
+                        headers=admin_hdr,
+                        json={
+                            "skill": "Scale",
+                            "items": [
+                                {
+                                    "id": "sc-1",
+                                    "kind": "choice",
+                                    "prompt": "One?",
+                                    "options": [{"id": "a", "label": "Yes"}, {"id": "b", "label": "No"}],
+                                    "answer": "a",
+                                },
+                                {
+                                    "id": "sc-2",
+                                    "kind": "choice",
+                                    "prompt": "Two?",
+                                    "options": [{"id": "a", "label": "Right"}, {"id": "b", "label": "Wrong"}],
+                                    "answer": "a",
+                                },
+                                {
+                                    "id": "sc-3",
+                                    "kind": "written",
+                                    "prompt": "Explain scaling.",
+                                },
+                            ],
+                        },
+                    )
+                    created = client.post(
+                        "/api/attempts",
+                        json={
+                            "candidateName": "Fast Reader",
+                            "profileId": "hiring",
+                            "skill": "Scale",
+                            "examTitle": "Scale Test",
+                            "durationMs": 600_000,
+                        },
+                    )
+                    self.assertEqual(created.status_code, 200)
+                    aid = created.json()["id"]
+                    ctok = created.json()["candidateToken"]
+                    chdr = {"X-Candidate-Token": ctok}
+
+                    # Wrong answer on sc-2 ("b"), right on sc-1 ("a"), text on sc-3
+                    client.post(
+                        f"/api/attempts/{aid}/submit",
+                        headers=chdr,
+                        json={"answers": {"sc-1": "a", "sc-2": "b", "sc-3": "Use pooling"}},
+                    )
+
+                    # Lightweight summary list avoids giant answerSheet/events arrays while keeping counts accurate
+                    listing = client.get("/api/attempts", headers=proctor_hdr)
+                    self.assertEqual(listing.status_code, 200)
+                    rows = listing.json()
+                    self.assertEqual(len(rows), 1)
+                    row = rows[0]
+                    self.assertEqual(row["correct"], 1)
+                    self.assertEqual(row["choiceCount"], 2)
+                    self.assertEqual(row["wrongCount"], 1)
+                    self.assertEqual(row["writtenCount"], 1)
+                    self.assertEqual(row["answeredCount"], 3)
+                    self.assertEqual(row["answerSheet"], [])
+                    self.assertEqual(row["events"], [])
+
+                    # Detail endpoint still loads full Checked Answer Sheet & events
+                    detail = client.get(f"/api/attempts/{aid}", headers=proctor_hdr)
+                    self.assertEqual(detail.status_code, 200)
+                    self.assertEqual(len(detail.json()["answerSheet"]), 3)
+
+                    # Expired sitting is auto-closed via batch close_expired_in_progress on admin summary
+                    client.post(
+                        "/api/admin/questions/bulk",
+                        headers=admin_hdr,
+                        json={
+                            "skill": "Scale",
+                            "items": [
+                                {
+                                    "id": "sc-4",
+                                    "kind": "choice",
+                                    "prompt": "Three?",
+                                    "options": [{"id": "a", "label": "Yes"}, {"id": "b", "label": "No"}],
+                                    "answer": "a",
+                                }
+                            ],
+                        },
+                    )
+                    expired_att = client.post(
+                        "/api/attempts",
+                        json={
+                            "candidateName": "Expired User",
+                            "profileId": "hiring",
+                            "skill": "Scale",
+                            "examTitle": "Scale Test",
+                            "durationMs": 600_000,
+                        },
+                    ).json()
+                    conn = backend_app.connect()
+                    past = (backend_app.now_utc() - timedelta(hours=2)).isoformat()
+                    conn.execute("UPDATE attempts SET started_at = ? WHERE id = ?", (past, expired_att["id"]))
+                    conn.commit()
+                    conn.close()
+
+                    summary = client.get("/api/admin/summary", headers=admin_hdr)
+                    self.assertEqual(summary.status_code, 200)
+                    self.assertEqual(summary.json()["inProgressSittings"], 0)
+                    self.assertEqual(summary.json()["submittedSittings"], 2)
+            finally:
+                backend_app.AUTO_REPLENISH_AI = old_rep
+                backend_app.REQUIRE_ID_CHECK = old_req_id
+                backend_app.DB_PATH = old_db
+                backend_app.FORCE_SQLITE = old_force
+
+    def test_pg_connection_pool_close_idempotent_and_safe(self) -> None:
+        class FakeInfo:
+            def __init__(self, status: int) -> None:
+                self.transaction_status = status
+
+        class FakeRaw:
+            def __init__(self, tx_status: int, closed: int = 0) -> None:
+                self.info = FakeInfo(tx_status)
+                self.closed = closed
+                self.rollbacks = 0
+
+            def rollback(self) -> None:
+                self.rollbacks += 1
+
+        class FakePool:
+            def __init__(self) -> None:
+                self.returned: list[tuple[object, bool]] = []
+
+            def putconn(self, conn, close=False) -> None:  # type: ignore[no-untyped-def]
+                self.returned.append((conn, bool(close)))
+
+        idle_status = getattr(getattr(backend_app.psycopg2, "extensions", None), "TRANSACTION_STATUS_IDLE", 0)
+        pool = FakePool()
+        idle_raw = FakeRaw(idle_status)
+        wrapped = backend_app.PgConnection(idle_raw, pool=pool)
+        wrapped.close()
+        wrapped.close()
+        self.assertEqual(idle_raw.rollbacks, 0)
+        self.assertEqual(len(pool.returned), 1)
+        self.assertFalse(pool.returned[0][1])
+
+        in_tx_raw = FakeRaw(idle_status + 2)
+        wrapped_tx = backend_app.PgConnection(in_tx_raw, pool=pool)
+        wrapped_tx.close()
+        if backend_app.psycopg2 is not None:
+            self.assertEqual(in_tx_raw.rollbacks, 1)
+        self.assertEqual(len(pool.returned), 2)
+        self.assertFalse(pool.returned[1][1])
+
+    def test_screen_chunk_streaming_limit_and_lightweight_heartbeat(self) -> None:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            old_db = backend_app.DB_PATH
+            old_force = backend_app.FORCE_SQLITE
+            old_req_id = backend_app.REQUIRE_ID_CHECK
+            old_rep = backend_app.AUTO_REPLENISH_AI
+            old_rec = backend_app.RECORDINGS_DIR
+            backend_app.DB_PATH = Path(tmp) / "cohort.sqlite"
+            backend_app.FORCE_SQLITE = True
+            backend_app.REQUIRE_ID_CHECK = False
+            backend_app.AUTO_REPLENISH_AI = False
+            backend_app.RECORDINGS_DIR = Path(tmp) / "recordings"
+            try:
+                backend_app.init_db()
+                with TestClient(backend_app.app) as client:
+                    admin_hdr = {
+                        "Authorization": f"Bearer {client.post('/api/auth/login', json={'password': backend_app.ADMIN_PASSWORD, 'portal': 'admin'}).json()['token']}"
+                    }
+                    proctor_hdr = {
+                        "Authorization": f"Bearer {client.post('/api/auth/login', json={'password': backend_app.CONSOLE_PASSWORD, 'portal': 'proctor'}).json()['token']}"
+                    }
+                    client.put("/api/admin/settings", headers=admin_hdr, json={"questionsPerSitting": 1})
+                    client.post(
+                        "/api/admin/questions/bulk",
+                        headers=admin_hdr,
+                        json={
+                            "skill": "Cohort",
+                            "items": [
+                                {
+                                    "kind": "choice",
+                                    "prompt": f"Q{i}?",
+                                    "options": [{"id": "a", "label": "A"}, {"id": "b", "label": "B"}],
+                                    "answer": "a",
+                                }
+                                for i in range(1, 3)
+                            ],
+                        },
+                    )
+                    a1 = client.post(
+                        "/api/attempts",
+                        json={"candidateName": "User One", "profileId": "hiring", "skill": "Cohort", "examTitle": "Cohort", "durationMs": 600_000},
+                    ).json()
+                    a2 = client.post(
+                        "/api/attempts",
+                        json={"candidateName": "User Two", "profileId": "hiring", "skill": "Cohort", "examTitle": "Cohort", "durationMs": 600_000},
+                    ).json()
+
+                    # Heartbeat remains lightweight (no events scan/payload) after an event is recorded
+                    client.post(
+                        f"/api/attempts/{a1['id']}/events",
+                        headers={"X-Candidate-Token": a1["candidateToken"]},
+                        json={
+                            "id": "ev-hb-1",
+                            "signal": "look_away",
+                            "level": "nudge",
+                            "message": "Look at screen",
+                            "detail": "Looked sideways",
+                            "at": 1000,
+                            "wall": int(time.time() * 1000),
+                        },
+                    )
+                    hb = client.post(
+                        f"/api/attempts/{a1['id']}/heartbeat",
+                        headers={"X-Candidate-Token": a1["candidateToken"]},
+                    )
+                    self.assertEqual(hb.status_code, 200)
+                    self.assertEqual(hb.json()["events"], [])
+                    self.assertGreater(hb.json()["remainingMs"], 0)
+
+                    # Threadpool binary upload & FileResponse streaming work cleanly
+                    fake_webm = b"\x1a\x45\xdf\xa3mock-webm-bytes"
+                    up = client.post(
+                        f"/api/attempts/{a1['id']}/screen",
+                        headers={"X-Candidate-Token": a1["candidateToken"], "Content-Type": "application/octet-stream"},
+                        content=fake_webm,
+                    )
+                    self.assertEqual(up.status_code, 200)
+                    self.assertEqual(up.json()["seq"], 1)
+                    dl = client.get(f"/api/attempts/{a1['id']}/screen/1", headers=proctor_hdr)
+                    self.assertEqual(dl.status_code, 200)
+                    self.assertEqual(dl.content, fake_webm)
+
+                    # Bounded list_attempts?limit=1 works accurately
+                    limited = client.get("/api/attempts?limit=1", headers=proctor_hdr)
+                    self.assertEqual(limited.status_code, 200)
+                    self.assertEqual(len(limited.json()), 1)
+                    self.assertEqual(limited.json()[0]["id"], a2["id"])
+            finally:
+                backend_app.RECORDINGS_DIR = old_rec
+                backend_app.AUTO_REPLENISH_AI = old_rep
+                backend_app.REQUIRE_ID_CHECK = old_req_id
                 backend_app.DB_PATH = old_db
                 backend_app.FORCE_SQLITE = old_force
 

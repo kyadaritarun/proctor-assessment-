@@ -4,7 +4,7 @@ import { createIdCheck } from "./api";
 interface IdCheckStepProps {
   candidateName: string;
   inviteCode?: string;
-  onApproved: (idCheckId: string) => void;
+  onApproved: (idCheckId: string, checkToken?: string) => void;
 }
 
 export function IdCheckStep({ candidateName, inviteCode, onApproved }: IdCheckStepProps) {
@@ -26,7 +26,7 @@ export function IdCheckStep({ candidateName, inviteCode, onApproved }: IdCheckSt
       setStatus(created.status);
       setMessage(created.message || "");
       if (created.status === "approved") {
-        onApproved(created.id);
+        onApproved(created.id, created.checkToken);
         return;
       }
       setError(created.message || "This does not look like a PAN or Aadhaar card. Upload a clear photo of the card.");

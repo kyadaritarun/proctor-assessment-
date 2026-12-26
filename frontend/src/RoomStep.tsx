@@ -40,9 +40,9 @@ export function RoomStep({ faceStream, onBack, onReady }: RoomStepProps) {
   }, []);
 
   useEffect(() => {
-    if (!sessionId) return;
+    if (!sessionId || !token) return;
     const pull = () => {
-      void getRoomSession(sessionId)
+      void getRoomSession(sessionId, token)
         .then((session) => {
           setPhoneLive(session.live);
           setPhoneShot(session.shot ?? "");
@@ -55,7 +55,7 @@ export function RoomStep({ faceStream, onBack, onReady }: RoomStepProps) {
     pull();
     const id = window.setInterval(pull, 2000);
     return () => window.clearInterval(id);
-  }, [sessionId]);
+  }, [sessionId, token]);
 
   useEffect(() => {
     if (!secondLive || !sessionId || !token) return;

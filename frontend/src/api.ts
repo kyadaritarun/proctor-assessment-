@@ -27,6 +27,7 @@ export interface AttemptRecord {
   candidateName: string;
   profileId: string;
   skill?: string | null;
+  idCheckId?: string | null;
   examTitle: string;
   durationMs: number;
   status: string;
@@ -36,6 +37,9 @@ export interface AttemptRecord {
   choiceCount: number | null;
   writtenScore?: number | null;
   writtenScores?: Record<string, number>;
+  answeredCount?: number;
+  wrongCount?: number;
+  writtenCount?: number;
   flagCount: number;
   openFlagCount: number;
   leftCount: number;
@@ -54,6 +58,7 @@ export interface AttemptRecord {
   liveAt?: string | null;
   roomScanReady?: boolean;
   screenChunkCount?: number;
+  encryptedShotsLocked?: boolean;
   proctorMessage?: string | null;
   proctorMessageAt?: string | null;
   terminatedReason?: string | null;
@@ -99,6 +104,7 @@ export interface HealthStatus {
   requireInvite: boolean;
   requireDesktop?: boolean;
   requireIdCheck?: boolean;
+  strictOnboarding?: boolean;
   questionCount: number;
   totalQuestionCount?: number;
   questionsPerSitting?: number;
@@ -140,6 +146,8 @@ export interface AiSettingsResponse {
 export interface InviteVerifyOut {
   valid: boolean;
   code: string;
+  inviteToken?: string;
+  inviteUrl?: string;
   candidateName: string | null;
   profileId: ProfileId;
   skill?: string | null;
@@ -150,6 +158,8 @@ export interface InviteVerifyOut {
 
 export interface InviteRecord {
   code: string;
+  inviteToken?: string;
+  inviteUrl?: string;
   candidateName: string | null;
   profileId: string;
   skill?: string | null;
@@ -157,6 +167,7 @@ export interface InviteRecord {
   hasRefShot: boolean;
   maxUses: number;
   usedCount: number;
+  revoked?: boolean;
   createdAt?: string;
   expiresAt: string | null;
 }
@@ -178,7 +189,7 @@ const CANDIDATE_TOKEN_KEY = "pa-candidate-token";
 
 function tokenKeyFor(portal?: StaffPortal): string {
   const active: StaffPortal =
-    portal ?? (typeof window !== "undefined" && window.location.hash === "#/proctor" ? "proctor" : "admin");
+    portal ?? (typeof window !== "undefined" && window.location.hash.startsWith("#/proctor") ? "proctor" : "admin");
   return active === "proctor" ? PROCTOR_TOKEN_KEY : ADMIN_TOKEN_KEY;
 }
 
@@ -194,12 +205,12 @@ export function setStaffToken(token: string, portal?: StaffPortal): void {
 }
 
 export function candidateTokenValue(): string {
-  return localStorage.getItem(CANDIDATE_TOKEN_KEY) ?? "";
+  return sessionStorage.getItem(CANDIDATE_TOKEN_KEY) ?? "";
 }
 
 export function setCandidateToken(token: string): void {
-  if (token) localStorage.setItem(CANDIDATE_TOKEN_KEY, token);
-  else localStorage.removeItem(CANDIDATE_TOKEN_KEY);
+  if (token) sessionStorage.setItem(CANDIDATE_TOKEN_KEY, token);
+  else sessionStorage.removeItem(CANDIDATE_TOKEN_KEY);
 }
 
 export class StaffAuthError extends Error {
@@ -274,6 +285,10 @@ export function createInvite(body: {
   return request("/api/admin/invites", { method: "POST", body: JSON.stringify(body) });
 }
 
+export function revokeInvite(code: string): Promise<{ code: string; revoked: boolean }> {
+  return request(`/api/admin/invites/${encodeURIComponent(code)}/revoke`, { method: "POST" });
+}
+
 export function getAdminSettings(): Promise<{ questionsPerSitting: number }> {
   return request("/api/admin/settings");
 }
@@ -289,8 +304,11 @@ export function releaseAssignedQuestions(body: {
   return request("/api/admin/questions/release", { method: "POST", body: JSON.stringify(body) });
 }
 
-export function prepareSkill(skill: string, needed = 1): Promise<AiJobStatus> {
-  return request("/api/skills/prepare", { method: "POST", body: JSON.stringify({ skill, needed }) });
+export function prepareSkill(skill: string, needed = 1, inviteCode?: string): Promise<AiJobStatus> {
+  return request("/api/skills/prepare", {
+    method: "POST",
+    body: JSON.stringify({ skill, needed, ...(inviteCode ? { inviteCode } : {}) }),
+  });
 }
 
 export function getSkillJob(jobId: string): Promise<AiJobStatus> {
@@ -432,6 +450,20 @@ export function bulkUploadQuestions(body: {
   return request("/api/admin/questions/bulk", { method: "POST", body: JSON.stringify(body) });
 }
 
+export function attestOnboarding(body: {
+  candidateName: string;
+  profileId: string;
+  inviteCode?: string;
+  skill?: string;
+  idCheckId?: string;
+  checkToken?: string;
+  roomSessionId?: string;
+  roomToken?: string;
+  faceMatched: boolean;
+}): Promise<{ onboardingToken: string; expiresInSec: number }> {
+  return request("/api/onboarding/attest", { method: "POST", body: JSON.stringify(body) });
+}
+
 export function createAttempt(body: {
   candidateName: string;
   profileId: string;
@@ -441,6 +473,7 @@ export function createAttempt(body: {
   inviteCode?: string;
   idCheckId?: string;
   roomSessionId?: string;
+  onboardingToken?: string;
 }): Promise<AttemptRecord> {
   return request("/api/attempts", { method: "POST", body: JSON.stringify(body) });
 }
@@ -460,20 +493,24 @@ export function heartbeatAttempt(attemptId: string): Promise<AttemptRecord> {
 export function createIdCheck(body: { candidateName: string; inviteCode?: string; idShot: string }): Promise<{
   id: string;
   status: string;
+  checkToken?: string;
   documentType?: string;
   message?: string;
 }> {
   return request("/api/id-checks", { method: "POST", body: JSON.stringify(body) });
 }
 
-export function getIdCheck(checkId: string): Promise<{
+export function getIdCheck(
+  checkId: string,
+  checkToken?: string,
+): Promise<{
   id: string;
   status: string;
   candidateName: string;
   documentType?: string | null;
   message?: string | null;
 }> {
-  return request(`/api/id-checks/${checkId}`);
+  return request(`/api/id-checks/${checkId}`, checkToken ? { headers: { "X-Check-Token": checkToken } } : {});
 }
 
 export interface IdCheckRecord {
@@ -486,6 +523,11 @@ export interface IdCheckRecord {
   documentType?: string | null;
   message?: string | null;
   idShot: string | null;
+  attemptId?: string | null;
+  attemptStatus?: string | null;
+  attemptSkill?: string | null;
+  attemptProfile?: string | null;
+  attemptStartedAt?: string | null;
 }
 
 export function listIdChecks(): Promise<IdCheckRecord[]> {
@@ -500,8 +542,16 @@ export function createRoomSession(): Promise<{ id: string; token: string }> {
   return request("/api/room-sessions", { method: "POST" });
 }
 
-export function getRoomSession(sessionId: string): Promise<{ id: string; live: boolean; shot: string | null }> {
-  return request(`/api/room-sessions/${sessionId}`);
+export function getRoomSession(
+  sessionId: string,
+  roomToken?: string,
+  brief = false,
+): Promise<{ id: string; live: boolean; shot: string | null }> {
+  const suffix = brief ? "?brief=1" : "";
+  return request(
+    `/api/room-sessions/${sessionId}${suffix}`,
+    roomToken ? { headers: { "X-Room-Token": roomToken } } : {},
+  );
 }
 
 export function postRoomFrame(sessionId: string, token: string, shot: string): Promise<{ ok: boolean }> {
@@ -627,4 +677,16 @@ export async function downloadCsv(path: string, filename: string, portal?: Staff
   link.download = filename;
   link.click();
   URL.revokeObjectURL(url);
+}
+
+export async function fetchProctorMediaUrl(path: string): Promise<string> {
+  const token = staffTokenValue("proctor");
+  const response = await fetch(apiUrl(path), { headers: token ? { Authorization: `Bearer ${token}` } : {} });
+  if (response.status === 401) {
+    setStaffToken("", "proctor");
+    throw new StaffAuthError();
+  }
+  if (!response.ok) throw new Error(`Recording not available (${response.status})`);
+  const blob = await response.blob();
+  return URL.createObjectURL(blob);
 }

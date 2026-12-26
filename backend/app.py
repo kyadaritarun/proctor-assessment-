@@ -17,29 +17,34 @@ import secrets
 import sqlite3
 import time
 import uuid
-from collections import defaultdict
-from contextlib import asynccontextmanager
+from collections import OrderedDict, defaultdict
+from contextlib import asynccontextmanager, contextmanager, nullcontext
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from threading import Condition, Lock, Thread
 
 from fastapi import FastAPI, Header, HTTPException, Request
+from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import Response, StreamingResponse
+from fastapi.responses import FileResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field
 
 import ai_agent
 import id_proof
+import security
 
 try:
-    from cryptography.fernet import Fernet, InvalidToken
+    from cryptography.fernet import Fernet, InvalidToken, MultiFernet
 except ImportError:  # pragma: no cover - optional fallback if cryptography is absent
     Fernet = None  # type: ignore[assignment]
+    MultiFernet = None  # type: ignore[assignment]
     InvalidToken = Exception  # type: ignore[assignment]
 
 try:
     import psycopg2
+    import psycopg2.extensions
     import psycopg2.extras
+    import psycopg2.pool
 except ImportError:  # pragma: no cover - optional fallback for SQLite-only setups
     psycopg2 = None  # type: ignore[assignment]
 
@@ -108,6 +113,16 @@ MAX_SHOT_BYTES = env_int("PROCTOR_MAX_SHOT_BYTES", 180_000)
 STAFF_PASSWORD = os.environ.get("PROCTOR_STAFF_PASSWORD", "centre-staff")
 ADMIN_PASSWORD = os.environ.get("PROCTOR_ADMIN_PASSWORD", "").strip() or STAFF_PASSWORD
 CONSOLE_PASSWORD = os.environ.get("PROCTOR_CONSOLE_PASSWORD", "").strip() or STAFF_PASSWORD
+APP_URL = os.environ.get("PROCTOR_APP_URL", "").strip()
+SIGNING_SECRET = security.load_signing_secret(Path(__file__).with_name(".signing.key"))
+DESKTOP_HMAC_SECRET = os.environ.get("PROCTOR_DESKTOP_SECRET", "").strip()
+STRICT_SIGNED_INVITES = env_bool("PROCTOR_STRICT_SIGNED_INVITES", False)
+STRICT_ONBOARDING = env_bool("PROCTOR_STRICT_ONBOARDING", False)
+AUTO_LOCK_STRIKES = env_bool("PROCTOR_AUTO_LOCK_STRIKES", True)
+MAX_OFFLINE_GRACE_MS = max(0, env_int("PROCTOR_MAX_OFFLINE_GRACE_MS", 20_000))
+PROFILE_MAX_STRIKES = {"hiring": 5, "senior": 6, "licensure": 3}
+RATE_LIMITER = security.SlidingRateLimiter()
+
 REQUIRE_INVITE = env_bool("PROCTOR_REQUIRE_INVITE", False)
 REQUIRE_DESKTOP = env_bool("PROCTOR_REQUIRE_DESKTOP", False)
 REQUIRE_ID_CHECK = env_bool("PROCTOR_REQUIRE_ID_CHECK", True)
@@ -117,37 +132,65 @@ RECORDINGS_DIR = Path(__file__).with_name("recordings")
 SESSION_TTL_HOURS = max(1, env_int("PROCTOR_SESSION_TTL_HOURS", 12))
 LOGIN_MAX_ATTEMPTS = max(3, env_int("PROCTOR_LOGIN_MAX_ATTEMPTS", 10))
 LOGIN_WINDOW_SEC = max(30, env_int("PROCTOR_LOGIN_WINDOW_SEC", 300))
+INVITE_RATE_LIMIT = max(10, env_int("PROCTOR_INVITE_RATE_LIMIT", 20))
+CANDIDATE_FLOW_RATE_LIMIT = max(20, env_int("PROCTOR_CANDIDATE_FLOW_RATE_LIMIT", 200))
 ENCRYPT_SNAPSHOTS = env_bool("PROCTOR_ENCRYPT_SNAPSHOTS", True)
 QUESTIONS_PER_ATTEMPT_DEFAULT = max(0, env_int("PROCTOR_QUESTIONS_PER_ATTEMPT", 30))
 AUTO_REPLENISH_AI = env_bool("PROCTOR_AI_AUTO_REPLENISH", True)
 SERVER_HOST = os.environ.get("HOST") or os.environ.get("PROCTOR_HOST", "127.0.0.1")
 SERVER_PORT = env_int("PORT", env_int("PROCTOR_PORT", 8000))
+DB_POOL_MIN = max(1, env_int("PROCTOR_DB_POOL_MIN", 2))
+DB_POOL_MAX = max(DB_POOL_MIN, env_int("PROCTOR_DB_POOL_MAX", 32))
 CORS_ORIGINS = [
     origin.strip()
     for origin in os.environ.get("PROCTOR_CORS_ORIGINS", "http://localhost:5173,http://127.0.0.1:5173").split(",")
     if origin.strip()
 ]
 
-lock = Lock()
+_SQLITE_LOCK = Lock()
+lock = _SQLITE_LOCK
+_LOGIN_LOCK = Lock()
+_POOL_LOCK = Lock()
+_SESSION_CACHE_LOCK = Lock()
+_DECRYPT_CACHE_LOCK = Lock()
+_AI_THREAD_LOCK = Lock()
+_PG_POOL = None
+_PG_POOL_SIG: tuple[str, int, str, str, str, str] | None = None
+_SESSION_CACHE: dict[tuple[str, str], tuple[str, float, float]] = {}
+_LAST_SESSION_PURGE_AT = 0.0
+_DECRYPT_CACHE: OrderedDict[tuple[int, str], str | None] = OrderedDict()
+_DECRYPT_CACHE_MAX = 256
 _login_attempts: dict[str, list[float]] = defaultdict(list)
 AI_HTTP_POST = None  # Injectable transport for unit tests
 _active_ai_threads: list[Thread] = []
 
 
-def _build_fernet() -> Fernet | None:  # type: ignore[valid-type]
+def _fernet_from_secret(raw_key: str) -> Fernet:  # type: ignore[valid-type]
+    try:
+        return Fernet(raw_key.encode("utf-8"))
+    except Exception:
+        digest = hashlib.sha256(raw_key.encode("utf-8")).digest()
+        return Fernet(base64.urlsafe_b64encode(digest))
+
+
+def _build_fernet():  # type: ignore[no-untyped-def]
     if not ENCRYPT_SNAPSHOTS or Fernet is None:
         return None
     raw_key = os.environ.get("PROCTOR_STORAGE_ENCRYPTION_KEY", "").strip()
+    ciphers: list[Fernet] = []  # type: ignore[valid-type]
     if raw_key:
-        try:
-            return Fernet(raw_key.encode("utf-8"))
-        except Exception:
-            digest = hashlib.sha256(raw_key.encode("utf-8")).digest()
-            return Fernet(base64.urlsafe_b64encode(digest))
+        ciphers.append(_fernet_from_secret(raw_key))
     if KEY_PATH.is_file():
         saved = KEY_PATH.read_bytes().strip()
-        if saved:
-            return Fernet(saved)
+        if saved and saved.decode("ascii", errors="ignore") != raw_key:
+            try:
+                ciphers.append(Fernet(saved))
+            except Exception:
+                pass
+    if len(ciphers) == 1:
+        return ciphers[0]
+    if len(ciphers) > 1 and MultiFernet is not None:
+        return MultiFernet(ciphers)
     generated = Fernet.generate_key()
     KEY_PATH.write_bytes(generated)
     return Fernet(generated)
@@ -170,19 +213,54 @@ def decrypt_shot(value: str | None) -> str | None:
         return None
     if not value.startswith("enc:") or _CIPHER is None:
         return value
+    digest = hashlib.sha256(value.encode("utf-8")).hexdigest()
+    cache_key = (id(_CIPHER), digest)
+    with _DECRYPT_CACHE_LOCK:
+        if cache_key in _DECRYPT_CACHE:
+            _DECRYPT_CACHE.move_to_end(cache_key)
+            return _DECRYPT_CACHE[cache_key]
     try:
-        return _CIPHER.decrypt(value[4:].encode("ascii")).decode("utf-8")
+        plain: str | None = _CIPHER.decrypt(value[4:].encode("ascii")).decode("utf-8")
     except InvalidToken:
-        return None
+        plain = None
+    with _DECRYPT_CACHE_LOCK:
+        _DECRYPT_CACHE[cache_key] = plain
+        _DECRYPT_CACHE.move_to_end(cache_key)
+        while len(_DECRYPT_CACHE) > _DECRYPT_CACHE_MAX:
+            _DECRYPT_CACHE.popitem(last=False)
+    return plain
 
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
+    try:
+        import anyio.to_thread
+
+        limiter = anyio.to_thread.current_default_thread_limiter()
+        if limiter.total_tokens < 64:
+            limiter.total_tokens = 64
+    except Exception:
+        pass
     init_db()
     yield
+    _close_pg_pool()
 
 
 app = FastAPI(title="Proctor Assessment", lifespan=lifespan)
+
+
+@app.middleware("http")
+async def add_security_headers(request: Request, call_next):
+    response = await call_next(request)
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("X-Frame-Options", "DENY")
+    response.headers.setdefault("Referrer-Policy", "no-referrer")
+    response.headers.setdefault("Permissions-Policy", "geolocation=(), payment=(), usb=()")
+    if request.url.path.startswith("/api/") and not request.url.path.endswith("/stream"):
+        response.headers.setdefault("Cache-Control", "no-store")
+    return response
+
+
 app.add_middleware(
     CORSMiddleware,
     allow_origins=CORS_ORIGINS,
@@ -206,8 +284,10 @@ def use_postgres() -> bool:
 class PgConnection:
     """Thin DB wrapper translating sqlite-style `?` placeholders for PostgreSQL."""
 
-    def __init__(self, raw_conn) -> None:  # type: ignore[no-untyped-def]
+    def __init__(self, raw_conn, pool=None) -> None:  # type: ignore[no-untyped-def]
         self._raw = raw_conn
+        self._pool = pool
+        self._closed = False
 
     def execute(self, sql: str, params: tuple[object, ...] | list[object] = ()):
         cur = self._raw.cursor()
@@ -236,11 +316,94 @@ class PgConnection:
         self._raw.rollback()
 
     def close(self) -> None:
-        self._raw.close()
+        if self._closed:
+            return
+        self._closed = True
+        if self._pool is None:
+            self._raw.close()
+            return
+        broken = bool(getattr(self._raw, "closed", 0))
+        if not broken:
+            try:
+                info = getattr(self._raw, "info", None)
+                tx = info.transaction_status if info is not None else None
+                if tx is not None and psycopg2 is not None and tx != psycopg2.extensions.TRANSACTION_STATUS_IDLE:
+                    self._raw.rollback()
+            except Exception:
+                broken = True
+        try:
+            self._pool.putconn(self._raw, close=broken)
+        except Exception:
+            try:
+                self._raw.close()
+            except Exception:
+                pass
+
+
+def _close_pg_pool() -> None:
+    global _PG_POOL, _PG_POOL_SIG
+    with _POOL_LOCK:
+        if _PG_POOL is not None:
+            try:
+                _PG_POOL.closeall()
+            except Exception:
+                pass
+            _PG_POOL = None
+            _PG_POOL_SIG = None
+
+
+def _get_pg_pool():  # type: ignore[no-untyped-def]
+    global _PG_POOL, _PG_POOL_SIG
+    sig = (DB_HOST, DB_PORT, DB_NAME, DB_USER, DB_PASSWORD, DB_SCHEMA)
+    with _POOL_LOCK:
+        if _PG_POOL is not None and _PG_POOL_SIG == sig:
+            return _PG_POOL
+        if _PG_POOL is not None:
+            try:
+                _PG_POOL.closeall()
+            except Exception:
+                pass
+            _PG_POOL = None
+        pool_cls = getattr(psycopg2, "pool", None)
+        if pool_cls is None:
+            return None
+        _PG_POOL = pool_cls.ThreadedConnectionPool(
+            DB_POOL_MIN,
+            DB_POOL_MAX,
+            host=DB_HOST,
+            port=DB_PORT,
+            dbname=DB_NAME,
+            user=DB_USER,
+            password=DB_PASSWORD,
+            options=f"-c search_path={DB_SCHEMA},public",
+            cursor_factory=psycopg2.extras.RealDictCursor,
+            connect_timeout=8,
+            keepalives=1,
+            keepalives_idle=30,
+            keepalives_interval=10,
+            keepalives_count=3,
+        )
+        _PG_POOL_SIG = sig
+        return _PG_POOL
+
+
+def db_guard():  # type: ignore[no-untyped-def]
+    # PostgreSQL handles concurrent reads/writes via MVCC; only SQLite needs a Python mutex.
+    return nullcontext() if use_postgres() else _SQLITE_LOCK
 
 
 def connect():  # type: ignore[no-untyped-def]
     if use_postgres():
+        pool = _get_pg_pool()
+        if pool is not None:
+            raw = pool.getconn()
+            if getattr(raw, "closed", 0):
+                try:
+                    pool.putconn(raw, close=True)
+                except Exception:
+                    pass
+                raw = pool.getconn()
+            return PgConnection(raw, pool=pool)
         raw = psycopg2.connect(
             host=DB_HOST,
             port=DB_PORT,
@@ -258,6 +421,22 @@ def connect():  # type: ignore[no-untyped-def]
     conn.execute("PRAGMA synchronous=NORMAL")
     conn.execute("PRAGMA busy_timeout=5000")
     return conn
+
+
+@contextmanager
+def open_db():  # type: ignore[no-untyped-def]
+    with db_guard():
+        conn = connect()
+        try:
+            yield conn
+        except Exception:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+            raise
+        finally:
+            conn.close()
 
 
 def ensure_column(conn, table: str, column: str, definition: str) -> None:  # type: ignore[no-untyped-def]
@@ -280,150 +459,180 @@ def ensure_column(conn, table: str, column: str, definition: str) -> None:  # ty
 
 
 def init_db() -> None:
-    with lock:
-        conn = connect()
-        if isinstance(conn, PgConnection):
-            conn.execute(f'CREATE SCHEMA IF NOT EXISTS "{DB_SCHEMA}"')
-            conn.execute(f'SET search_path TO "{DB_SCHEMA}", public')
-        conn.executescript(
-            """
-            CREATE TABLE IF NOT EXISTS attempts (
-              id TEXT PRIMARY KEY,
-              candidate_name TEXT NOT NULL,
-              profile_id TEXT NOT NULL,
-              exam_title TEXT NOT NULL,
-              duration_ms BIGINT NOT NULL,
-              status TEXT NOT NULL,
-              started_at TEXT NOT NULL,
-              submitted_at TEXT,
-              correct INTEGER,
-              choice_count INTEGER,
-              answers_json TEXT NOT NULL DEFAULT '{}'
-            );
-            CREATE TABLE IF NOT EXISTS events (
-              id TEXT PRIMARY KEY,
-              attempt_id TEXT NOT NULL,
-              signal TEXT NOT NULL,
-              level TEXT NOT NULL,
-              message TEXT NOT NULL,
-              detail TEXT NOT NULL,
-              at_ms REAL NOT NULL,
-              wall BIGINT NOT NULL
-            );
-            CREATE TABLE IF NOT EXISTS questions (
-              id TEXT PRIMARY KEY,
-              kind TEXT NOT NULL,
-              prompt TEXT NOT NULL,
-              options_json TEXT NOT NULL,
-              answer TEXT,
-              position INTEGER NOT NULL
-            );
-            CREATE TABLE IF NOT EXISTS sessions (
-              token TEXT PRIMARY KEY,
-              created_at TEXT NOT NULL
-            );
-            CREATE TABLE IF NOT EXISTS invites (
-              code TEXT PRIMARY KEY,
-              candidate_name TEXT,
-              profile_id TEXT NOT NULL,
-              ref_shot TEXT,
-              max_uses INTEGER NOT NULL DEFAULT 1,
-              used_count INTEGER NOT NULL DEFAULT 0,
-              created_at TEXT NOT NULL,
-              expires_at TEXT
-            );
-            CREATE TABLE IF NOT EXISTS audit_logs (
-              id TEXT PRIMARY KEY,
-              actor TEXT NOT NULL,
-              action TEXT NOT NULL,
-              target_id TEXT NOT NULL,
-              detail TEXT NOT NULL,
-              created_at TEXT NOT NULL
-            );
-            CREATE TABLE IF NOT EXISTS settings (
-              key TEXT PRIMARY KEY,
-              value TEXT NOT NULL
-            );
-            CREATE TABLE IF NOT EXISTS id_checks (
-              id TEXT PRIMARY KEY,
-              candidate_name TEXT NOT NULL,
-              invite_code TEXT,
-              id_shot TEXT NOT NULL,
-              status TEXT NOT NULL,
-              created_at TEXT NOT NULL,
-              reviewed_at TEXT,
-              reviewer TEXT,
-              document_type TEXT,
-              detect_reason TEXT
-            );
-            CREATE TABLE IF NOT EXISTS room_sessions (
-              id TEXT PRIMARY KEY,
-              token TEXT NOT NULL,
-              attempt_id TEXT,
-              room_shot TEXT,
-              updated_at TEXT,
-              created_at TEXT NOT NULL
-            );
-            CREATE TABLE IF NOT EXISTS screen_chunks (
-              attempt_id TEXT NOT NULL,
-              seq INTEGER NOT NULL,
-              path TEXT NOT NULL,
-              created_at TEXT NOT NULL,
-              PRIMARY KEY (attempt_id, seq)
-            );
-            CREATE TABLE IF NOT EXISTS ai_jobs (
-              id TEXT PRIMARY KEY,
-              skill TEXT NOT NULL,
-              status TEXT NOT NULL,
-              provider TEXT,
-              model TEXT,
-              requested_count INTEGER NOT NULL DEFAULT 5,
-              generated_count INTEGER NOT NULL DEFAULT 0,
-              message TEXT NOT NULL DEFAULT '',
-              error TEXT,
-              created_at TEXT NOT NULL,
-              updated_at TEXT NOT NULL
-            );
-            CREATE INDEX IF NOT EXISTS idx_events_attempt_wall ON events(attempt_id, wall DESC);
-            CREATE INDEX IF NOT EXISTS idx_attempts_started ON attempts(started_at DESC);
-            """
-        )
-        ensure_column(conn, "events", "shot", "TEXT")
-        ensure_column(conn, "events", "review", "TEXT")
-        ensure_column(conn, "sessions", "role", "TEXT NOT NULL DEFAULT 'staff'")
-        ensure_column(conn, "attempts", "candidate_token", "TEXT")
-        ensure_column(conn, "attempts", "invite_code", "TEXT")
-        ensure_column(conn, "attempts", "question_order_json", "TEXT")
-        ensure_column(conn, "attempts", "paused_at", "TEXT")
-        ensure_column(conn, "attempts", "extra_ms", "BIGINT NOT NULL DEFAULT 0")
-        ensure_column(conn, "attempts", "proctor_message", "TEXT")
-        ensure_column(conn, "attempts", "proctor_message_at", "TEXT")
-        ensure_column(conn, "attempts", "terminated_reason", "TEXT")
-        ensure_column(conn, "attempts", "last_heartbeat_at", "TEXT")
-        ensure_column(conn, "attempts", "written_scores_json", "TEXT NOT NULL DEFAULT '{}'")
-        ensure_column(conn, "questions", "skill", "TEXT NOT NULL DEFAULT 'General'")
-        ensure_column(conn, "questions", "assigned_to", "TEXT")
-        ensure_column(conn, "questions", "assigned_attempt_id", "TEXT")
-        ensure_column(conn, "questions", "assigned_at", "TEXT")
-        ensure_column(conn, "invites", "skill", "TEXT")
-        ensure_column(conn, "invites", "question_count", "INTEGER")
-        ensure_column(conn, "attempts", "skill", "TEXT")
-        ensure_column(conn, "attempts", "heartbeat_lost_at", "TEXT")
-        ensure_column(conn, "attempts", "live_face_shot", "TEXT")
-        ensure_column(conn, "attempts", "live_room_shot", "TEXT")
-        ensure_column(conn, "attempts", "live_screen_shot", "TEXT")
-        ensure_column(conn, "attempts", "live_at", "TEXT")
-        ensure_column(conn, "attempts", "id_check_id", "TEXT")
-        ensure_column(conn, "attempts", "room_session_id", "TEXT")
-        ensure_column(conn, "attempts", "room_scan_path", "TEXT")
-        ensure_column(conn, "id_checks", "document_type", "TEXT")
-        ensure_column(conn, "id_checks", "detect_reason", "TEXT")
-        RECORDINGS_DIR.mkdir(parents=True, exist_ok=True)
-        purge_snapshots(conn)
-        purge_recordings(conn)
-        purge_expired_sessions(conn)
-        conn.commit()
-        conn.close()
+    with open_db() as conn:
+        is_pg = isinstance(conn, PgConnection)
+        if is_pg:
+            conn.execute("SELECT pg_advisory_lock(7249101)")
+        try:
+            if is_pg:
+                conn.execute(f'CREATE SCHEMA IF NOT EXISTS "{DB_SCHEMA}"')
+                conn.execute(f'SET search_path TO "{DB_SCHEMA}", public')
+            conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS attempts (
+                  id TEXT PRIMARY KEY,
+                  candidate_name TEXT NOT NULL,
+                  profile_id TEXT NOT NULL,
+                  exam_title TEXT NOT NULL,
+                  duration_ms BIGINT NOT NULL,
+                  status TEXT NOT NULL,
+                  started_at TEXT NOT NULL,
+                  submitted_at TEXT,
+                  correct INTEGER,
+                  choice_count INTEGER,
+                  answers_json TEXT NOT NULL DEFAULT '{}'
+                );
+                CREATE TABLE IF NOT EXISTS events (
+                  id TEXT PRIMARY KEY,
+                  attempt_id TEXT NOT NULL,
+                  signal TEXT NOT NULL,
+                  level TEXT NOT NULL,
+                  message TEXT NOT NULL,
+                  detail TEXT NOT NULL,
+                  at_ms REAL NOT NULL,
+                  wall BIGINT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS questions (
+                  id TEXT PRIMARY KEY,
+                  kind TEXT NOT NULL,
+                  prompt TEXT NOT NULL,
+                  options_json TEXT NOT NULL,
+                  answer TEXT,
+                  position INTEGER NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS sessions (
+                  token TEXT PRIMARY KEY,
+                  created_at TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS invites (
+                  code TEXT PRIMARY KEY,
+                  candidate_name TEXT,
+                  profile_id TEXT NOT NULL,
+                  ref_shot TEXT,
+                  max_uses INTEGER NOT NULL DEFAULT 1,
+                  used_count INTEGER NOT NULL DEFAULT 0,
+                  created_at TEXT NOT NULL,
+                  expires_at TEXT
+                );
+                CREATE TABLE IF NOT EXISTS audit_logs (
+                  id TEXT PRIMARY KEY,
+                  actor TEXT NOT NULL,
+                  action TEXT NOT NULL,
+                  target_id TEXT NOT NULL,
+                  detail TEXT NOT NULL,
+                  created_at TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS settings (
+                  key TEXT PRIMARY KEY,
+                  value TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS id_checks (
+                  id TEXT PRIMARY KEY,
+                  candidate_name TEXT NOT NULL,
+                  invite_code TEXT,
+                  id_shot TEXT NOT NULL,
+                  status TEXT NOT NULL,
+                  created_at TEXT NOT NULL,
+                  reviewed_at TEXT,
+                  reviewer TEXT,
+                  document_type TEXT,
+                  detect_reason TEXT
+                );
+                CREATE TABLE IF NOT EXISTS room_sessions (
+                  id TEXT PRIMARY KEY,
+                  token TEXT NOT NULL,
+                  attempt_id TEXT,
+                  room_shot TEXT,
+                  updated_at TEXT,
+                  created_at TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS screen_chunks (
+                  attempt_id TEXT NOT NULL,
+                  seq INTEGER NOT NULL,
+                  path TEXT NOT NULL,
+                  created_at TEXT NOT NULL,
+                  PRIMARY KEY (attempt_id, seq)
+                );
+                CREATE TABLE IF NOT EXISTS ai_jobs (
+                  id TEXT PRIMARY KEY,
+                  skill TEXT NOT NULL,
+                  status TEXT NOT NULL,
+                  provider TEXT,
+                  model TEXT,
+                  requested_count INTEGER NOT NULL DEFAULT 5,
+                  generated_count INTEGER NOT NULL DEFAULT 0,
+                  message TEXT NOT NULL DEFAULT '',
+                  error TEXT,
+                  created_at TEXT NOT NULL,
+                  updated_at TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS used_nonces (
+                  nonce TEXT PRIMARY KEY,
+                  kind TEXT NOT NULL,
+                  used_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_events_attempt_wall ON events(attempt_id, wall DESC);
+                CREATE INDEX IF NOT EXISTS idx_attempts_started ON attempts(started_at DESC);
+                """
+            )
+            ensure_column(conn, "events", "shot", "TEXT")
+            ensure_column(conn, "events", "review", "TEXT")
+            ensure_column(conn, "sessions", "role", "TEXT NOT NULL DEFAULT 'staff'")
+            ensure_column(conn, "attempts", "candidate_token", "TEXT")
+            ensure_column(conn, "attempts", "invite_code", "TEXT")
+            ensure_column(conn, "attempts", "question_order_json", "TEXT")
+            ensure_column(conn, "attempts", "paused_at", "TEXT")
+            ensure_column(conn, "attempts", "extra_ms", "BIGINT NOT NULL DEFAULT 0")
+            ensure_column(conn, "attempts", "proctor_message", "TEXT")
+            ensure_column(conn, "attempts", "proctor_message_at", "TEXT")
+            ensure_column(conn, "attempts", "terminated_reason", "TEXT")
+            ensure_column(conn, "attempts", "last_heartbeat_at", "TEXT")
+            ensure_column(conn, "attempts", "written_scores_json", "TEXT NOT NULL DEFAULT '{}'")
+            ensure_column(conn, "questions", "skill", "TEXT NOT NULL DEFAULT 'General'")
+            ensure_column(conn, "questions", "assigned_to", "TEXT")
+            ensure_column(conn, "questions", "assigned_attempt_id", "TEXT")
+            ensure_column(conn, "questions", "assigned_at", "TEXT")
+            ensure_column(conn, "invites", "skill", "TEXT")
+            ensure_column(conn, "invites", "question_count", "INTEGER")
+            ensure_column(conn, "attempts", "skill", "TEXT")
+            ensure_column(conn, "attempts", "heartbeat_lost_at", "TEXT")
+            ensure_column(conn, "attempts", "live_face_shot", "TEXT")
+            ensure_column(conn, "attempts", "live_room_shot", "TEXT")
+            ensure_column(conn, "attempts", "live_screen_shot", "TEXT")
+            ensure_column(conn, "attempts", "live_at", "TEXT")
+            ensure_column(conn, "attempts", "id_check_id", "TEXT")
+            ensure_column(conn, "attempts", "room_session_id", "TEXT")
+            ensure_column(conn, "attempts", "room_scan_path", "TEXT")
+            ensure_column(conn, "id_checks", "document_type", "TEXT")
+            ensure_column(conn, "id_checks", "detect_reason", "TEXT")
+            ensure_column(conn, "id_checks", "check_token", "TEXT")
+            ensure_column(conn, "invites", "revoked", "INTEGER NOT NULL DEFAULT 0")
+            ensure_column(conn, "attempts", "candidate_ua_hash", "TEXT")
+            ensure_column(conn, "attempts", "offline_grace_ms", "BIGINT NOT NULL DEFAULT 0")
+            conn.executescript(
+                """
+                CREATE INDEX IF NOT EXISTS idx_attempts_status_started ON attempts(status, started_at DESC);
+                CREATE INDEX IF NOT EXISTS idx_attempts_id_check ON attempts(id_check_id);
+                CREATE INDEX IF NOT EXISTS idx_questions_lower_skill_pos ON questions(LOWER(skill), position, id);
+                CREATE INDEX IF NOT EXISTS idx_questions_assigned_skill ON questions(assigned_to, LOWER(skill));
+                CREATE INDEX IF NOT EXISTS idx_events_attempt_level ON events(attempt_id, level, review);
+                CREATE INDEX IF NOT EXISTS idx_sessions_created ON sessions(created_at);
+                CREATE INDEX IF NOT EXISTS idx_id_checks_created ON id_checks(created_at DESC);
+                CREATE INDEX IF NOT EXISTS idx_audit_created ON audit_logs(created_at DESC);
+                CREATE INDEX IF NOT EXISTS idx_ai_jobs_created ON ai_jobs(created_at DESC);
+                """
+            )
+            RECORDINGS_DIR.mkdir(parents=True, exist_ok=True)
+            purge_snapshots(conn)
+            purge_recordings(conn)
+            purge_expired_sessions(conn)
+            conn.commit()
+        finally:
+            if is_pg:
+                try:
+                    conn.execute("SELECT pg_advisory_unlock(7249101)")
+                except Exception:
+                    pass
 
 
 def purge_snapshots(conn: sqlite3.Connection) -> None:
@@ -499,14 +708,35 @@ def desktop_client(client_header: str | None) -> bool:
     return bool(client_header and client_header.strip().lower().startswith("desktop"))
 
 
-def require_real_sitting_client(profile_id: str, client_header: str | None) -> None:
+def require_real_sitting_client(
+    profile_id: str,
+    client_header: str | None,
+    request: Request | None = None,
+) -> None:
     if not REQUIRE_DESKTOP or profile_id == "practice":
+        return
+    if request is not None and DESKTOP_HMAC_SECRET:
+        ok = security.verify_desktop_attestation(
+            DESKTOP_HMAC_SECRET,
+            client_header,
+            request.headers.get("x-proctor-client-ts"),
+            request.headers.get("x-proctor-client-sig"),
+            request.method,
+            request.url.path,
+        )
+        if not ok:
+            raise HTTPException(status_code=403, detail="This sitting must be taken in a verified Windows app")
         return
     if not desktop_client(client_header):
         raise HTTPException(status_code=403, detail="This sitting must be taken in the Windows app")
 
 
-def require_approved_id_check(conn: sqlite3.Connection, profile_id: str, id_check_id: str | None) -> None:
+def require_approved_id_check(
+    conn: sqlite3.Connection,
+    profile_id: str,
+    id_check_id: str | None,
+    candidate_name: str | None = None,
+) -> None:
     if not REQUIRE_ID_CHECK or profile_id == "practice":
         return
     if not id_check_id:
@@ -514,37 +744,71 @@ def require_approved_id_check(conn: sqlite3.Connection, profile_id: str, id_chec
     row = conn.execute("SELECT * FROM id_checks WHERE id = ?", (id_check_id,)).fetchone()
     if row is None or row["status"] != "approved":
         raise HTTPException(status_code=403, detail="The centre has not approved this ID check")
+    reused = conn.execute("SELECT id FROM attempts WHERE id_check_id = ? LIMIT 1", (id_check_id,)).fetchone()
+    if reused is not None:
+        raise HTTPException(status_code=409, detail="This ID check was already used for another sitting")
+    if candidate_name and row["candidate_name"]:
+        if row["candidate_name"].strip().lower() != candidate_name.strip().lower():
+            raise HTTPException(status_code=403, detail="Candidate name does not match the verified ID check")
 
 
-def apply_heartbeat_watch(conn: sqlite3.Connection, attempt_id: str) -> None:
-    row = conn.execute("SELECT * FROM attempts WHERE id = ?", (attempt_id,)).fetchone()
+_ATTEMPT_META_COLS = (
+    "id, candidate_name, profile_id, skill, exam_title, duration_ms, status, started_at, "
+    "submitted_at, correct, choice_count, answers_json, written_scores_json, candidate_token, "
+    "invite_code, question_order_json, paused_at, extra_ms, proctor_message, proctor_message_at, "
+    "terminated_reason, last_heartbeat_at, heartbeat_lost_at, live_at, id_check_id, "
+    "room_session_id, room_scan_path, candidate_ua_hash, offline_grace_ms"
+)
+
+
+def apply_heartbeat_watch(conn: sqlite3.Connection, attempt_id: str, row=None) -> bool:  # type: ignore[no-untyped-def]
+    if row is None:
+        row = conn.execute(f"SELECT {_ATTEMPT_META_COLS} FROM attempts WHERE id = ?", (attempt_id,)).fetchone()
     if row is None or row["status"] != "in_progress":
-        return
+        return False
     keys = row.keys()
     if "paused_at" in keys and row["paused_at"]:
-        return
+        return False
     last = row["last_heartbeat_at"] if "last_heartbeat_at" in keys and row["last_heartbeat_at"] else row["started_at"]
     age = (now_utc() - parse_time(last)).total_seconds()
     lost = row["heartbeat_lost_at"] if "heartbeat_lost_at" in keys else None
     if age >= HEARTBEAT_STALE_SEC and not lost:
-        conn.execute("UPDATE attempts SET heartbeat_lost_at = ? WHERE id = ?", (now_iso(), attempt_id))
-        conn.commit()
-        return
-    if age < HEARTBEAT_STALE_SEC and lost:
-        lost_ms = max(0, int((now_utc() - parse_time(lost)).total_seconds() * 1000))
+        now_dt = now_utc()
+        conn.execute("UPDATE attempts SET heartbeat_lost_at = ? WHERE id = ?", (now_dt.isoformat(), attempt_id))
+        wall_ms = int(now_dt.timestamp() * 1000)
         conn.execute(
-            "UPDATE attempts SET heartbeat_lost_at = NULL, extra_ms = COALESCE(extra_ms, 0) + ? WHERE id = ?",
-            (lost_ms, attempt_id),
+            "INSERT INTO events (id, attempt_id, signal, level, message, detail, at_ms, wall) VALUES (?, ?, ?, ?, ?, ?, 0, ?) ON CONFLICT (id) DO NOTHING",
+            (f"network_disconnect-{wall_ms}", attempt_id, "network_disconnect", "nudge", "Session heartbeat interrupted.", "Browser lost connection to session server.", wall_ms),
         )
         conn.commit()
+        return True
+    if age < HEARTBEAT_STALE_SEC and lost:
+        raw_lost_ms = max(0, int((now_utc() - parse_time(lost)).total_seconds() * 1000))
+        used_grace = int(row["offline_grace_ms"] or 0) if "offline_grace_ms" in keys else 0
+        allowed_extra = max(0, min(raw_lost_ms, MAX_OFFLINE_GRACE_MS - used_grace))
+        conn.execute(
+            "UPDATE attempts SET heartbeat_lost_at = NULL, extra_ms = COALESCE(extra_ms, 0) + ?, offline_grace_ms = COALESCE(offline_grace_ms, 0) + ? WHERE id = ?",
+            (allowed_extra, allowed_extra, attempt_id),
+        )
+        conn.commit()
+        return True
+    return False
 
 
 def choice_key(conn: sqlite3.Connection, allowed_ids: set[str] | None = None) -> dict[str, str]:
+    if allowed_ids is not None:
+        if not allowed_ids:
+            return {}
+        ids = list(allowed_ids)
+        placeholders = ", ".join("?" for _ in ids)
+        rows = conn.execute(
+            f"SELECT id, answer FROM questions WHERE kind = 'choice' AND answer IS NOT NULL AND answer != '' AND id IN ({placeholders})",
+            tuple(ids),
+        ).fetchall()
+        return {row["id"]: row["answer"] for row in rows}
     rows = conn.execute(
         "SELECT id, answer FROM questions WHERE kind = 'choice' AND answer IS NOT NULL AND answer != ''"
     ).fetchall()
-    if allowed_ids is not None:
-        return {row["id"]: row["answer"] for row in rows if row["id"] in allowed_ids}
     return {row["id"]: row["answer"] for row in rows}
 
 
@@ -725,20 +989,49 @@ def make_question_slug(skill: str, prompt: str, existing_ids: set[str]) -> str:
     return candidate
 
 
+def _session_cache_scope() -> str:
+    return f"pg:{DB_HOST}:{DB_PORT}:{DB_NAME}:{DB_SCHEMA}" if use_postgres() else f"sqlite:{DB_PATH}"
+
+
 def require_staff(authorization: str | None) -> str:
+    global _LAST_SESSION_PURGE_AT
     if not authorization or not authorization.lower().startswith("bearer "):
         raise HTTPException(status_code=401, detail="Staff sign-in required")
     token = authorization.split(" ", 1)[1].strip()
-    conn = connect()
-    purge_expired_sessions(conn)
-    row = conn.execute("SELECT token, created_at, role FROM sessions WHERE token = ?", (token,)).fetchone()
-    conn.commit()
-    conn.close()
+    scope = _session_cache_scope()
+    digest = hashlib.sha256(token.encode("utf-8")).hexdigest()
+    cache_key = (scope, digest)
+    now_mono = time.monotonic()
+    now_wall = time.time()
+    with _SESSION_CACHE_LOCK:
+        cached = _SESSION_CACHE.get(cache_key)
+        if cached and now_mono < cached[2] and now_wall <= cached[1]:
+            return cached[0]
+
+    with open_db() as conn:
+        if now_mono - _LAST_SESSION_PURGE_AT >= 60.0:
+            purge_expired_sessions(conn)
+            conn.commit()
+            _LAST_SESSION_PURGE_AT = now_mono
+        row = conn.execute("SELECT token, created_at, role FROM sessions WHERE token = ?", (token,)).fetchone()
+
     if row is None or not hmac.compare_digest(row["token"], token):
+        with _SESSION_CACHE_LOCK:
+            _SESSION_CACHE.pop(cache_key, None)
         raise HTTPException(status_code=401, detail="Staff sign-in required")
-    if now_utc() - parse_time(row["created_at"]) > timedelta(hours=SESSION_TTL_HOURS):
+    expires_at = parse_time(row["created_at"]) + timedelta(hours=SESSION_TTL_HOURS)
+    if now_utc() > expires_at:
+        with _SESSION_CACHE_LOCK:
+            _SESSION_CACHE.pop(cache_key, None)
         raise HTTPException(status_code=401, detail="Staff session expired")
-    return str(row["role"] or "staff")
+    role = str(row["role"] or "staff")
+    with _SESSION_CACHE_LOCK:
+        _SESSION_CACHE[cache_key] = (role, expires_at.timestamp(), now_mono + 30.0)
+        if len(_SESSION_CACHE) > 256:
+            stale = [k for k, v in _SESSION_CACHE.items() if now_mono >= v[2] or now_wall > v[1]]
+            for k in stale:
+                _SESSION_CACHE.pop(k, None)
+    return role
 
 
 def require_proctor(authorization: str | None) -> str:
@@ -764,21 +1057,31 @@ def staff_signed_in(authorization: str | None) -> bool:
     return True
 
 
-def require_candidate(row: sqlite3.Row, candidate_token: str | None) -> None:
+def require_candidate(
+    row: sqlite3.Row,
+    candidate_token: str | None,
+    request: Request | None = None,
+) -> None:
     expected = row["candidate_token"] if "candidate_token" in row.keys() else None
     if not expected:
         return
     if not candidate_token or not hmac.compare_digest(expected, candidate_token.strip()):
         raise HTTPException(status_code=401, detail="Candidate sitting token required")
+    bound_ua = row["candidate_ua_hash"] if "candidate_ua_hash" in row.keys() else None
+    if bound_ua and request is not None:
+        current_ua = security.fingerprint_user_agent(request)
+        if current_ua and not hmac.compare_digest(str(bound_ua), current_ua):
+            raise HTTPException(status_code=401, detail="Sitting token is bound to another browser or device")
 
 
 def check_login_rate_limit(client_key: str) -> None:
     now = time.monotonic()
-    recent = [ts for ts in _login_attempts[client_key] if now - ts < LOGIN_WINDOW_SEC]
-    _login_attempts[client_key] = recent
-    if len(recent) >= LOGIN_MAX_ATTEMPTS:
-        raise HTTPException(status_code=429, detail="Too many sign-in attempts. Wait a few minutes and try again.")
-    recent.append(now)
+    with _LOGIN_LOCK:
+        recent = [ts for ts in _login_attempts[client_key] if now - ts < LOGIN_WINDOW_SEC]
+        _login_attempts[client_key] = recent
+        if len(recent) >= LOGIN_MAX_ATTEMPTS:
+            raise HTTPException(status_code=429, detail="Too many sign-in attempts. Wait a few minutes and try again.")
+        recent.append(now)
 
 
 def get_questions_per_sitting(conn) -> int:  # type: ignore[no-untyped-def]
@@ -800,6 +1103,85 @@ def build_question_order(
 ) -> list[dict[str, object]]:
     """Assigns strictly unassigned questions to a sitting so no two students share the same question."""
     skill_filter = normalize_skill_filter(skill)
+    effective_limit = limit_count if (limit_count is not None and limit_count > 0) else get_questions_per_sitting(conn)
+    rng = random.Random(attempt_id)
+    assigned_at = now_iso()
+
+    if isinstance(conn, PgConnection):
+        limit_clause = "LIMIT ?" if effective_limit > 0 else ""
+        if skill_filter:
+            params: list[object] = [skill_filter]
+            if effective_limit > 0:
+                params.append(effective_limit)
+            params.extend([candidate_name, attempt_id, assigned_at])
+            claimed = conn.execute(
+                f"""
+                WITH picked AS (
+                    SELECT id
+                    FROM questions
+                    WHERE LOWER(skill) = LOWER(?) AND assigned_to IS NULL
+                    ORDER BY RANDOM()
+                    {limit_clause}
+                    FOR UPDATE SKIP LOCKED
+                )
+                UPDATE questions AS q
+                SET assigned_to = ?, assigned_attempt_id = ?, assigned_at = ?
+                FROM picked
+                WHERE q.id = picked.id
+                RETURNING q.id, q.kind, q.options_json
+                """,
+                tuple(params),
+            ).fetchall()
+        else:
+            params = []
+            if effective_limit > 0:
+                params.append(effective_limit)
+            params.extend([candidate_name, attempt_id, assigned_at])
+            claimed = conn.execute(
+                f"""
+                WITH picked AS (
+                    SELECT id
+                    FROM questions
+                    WHERE assigned_to IS NULL
+                    ORDER BY RANDOM()
+                    {limit_clause}
+                    FOR UPDATE SKIP LOCKED
+                )
+                UPDATE questions AS q
+                SET assigned_to = ?, assigned_attempt_id = ?, assigned_at = ?
+                FROM picked
+                WHERE q.id = picked.id
+                RETURNING q.id, q.kind, q.options_json
+                """,
+                tuple(params),
+            ).fetchall()
+
+        if not claimed:
+            if skill_filter:
+                total_rows = int(
+                    conn.execute("SELECT COUNT(*) AS n FROM questions WHERE LOWER(skill) = LOWER(?)", (skill_filter,)).fetchone()["n"]
+                )
+            else:
+                total_rows = int(conn.execute("SELECT COUNT(*) AS n FROM questions").fetchone()["n"])
+            if total_rows == 0:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"No questions found for skill '{skill_filter}'" if skill_filter else "Question bank is empty.",
+                )
+            target = f"for skill '{skill_filter}'" if skill_filter else "in the Question Bank"
+            raise HTTPException(
+                status_code=409,
+                detail=f"All questions {target} have already been assigned to other students. Upload new Q&As or reset assignments in #/admin.",
+            )
+
+        order: list[dict[str, object]] = []
+        for row in claimed:
+            opt_ids = [opt["id"] for opt in json.loads(row["options_json"] or "[]")]
+            if row["kind"] == "choice":
+                rng.shuffle(opt_ids)
+            order.append({"id": row["id"], "options": opt_ids})
+        return order
+
     if skill_filter:
         total_rows = int(
             conn.execute("SELECT COUNT(*) AS n FROM questions WHERE LOWER(skill) = LOWER(?)", (skill_filter,)).fetchone()["n"]
@@ -836,15 +1218,11 @@ def build_question_order(
             detail=f"All questions {target} have already been assigned to other students. Upload new Q&As or reset assignments in #/admin.",
         )
 
-    rng = random.Random(attempt_id)
     shuffled_rows = list(rows)
     rng.shuffle(shuffled_rows)
-
-    effective_limit = limit_count if (limit_count is not None and limit_count > 0) else get_questions_per_sitting(conn)
     pool_limit = effective_limit if effective_limit > 0 else len(shuffled_rows)
 
-    assigned_at = now_iso()
-    order: list[dict[str, object]] = []
+    order = []
     for row in shuffled_rows:
         if len(order) >= pool_limit:
             break
@@ -880,6 +1258,19 @@ class AttemptIn(BaseModel):
     skill: str | None = None
     idCheckId: str | None = None
     roomSessionId: str | None = None
+    onboardingToken: str | None = None
+
+
+class OnboardingAttestIn(BaseModel):
+    candidateName: str = Field(min_length=1, max_length=80)
+    profileId: str = "hiring"
+    inviteCode: str | None = None
+    skill: str | None = None
+    idCheckId: str | None = None
+    checkToken: str | None = None
+    roomSessionId: str | None = None
+    roomToken: str | None = None
+    faceMatched: bool = False
 
 
 class AnswersIn(BaseModel):
@@ -974,6 +1365,7 @@ class ReleaseQuestionsIn(BaseModel):
 class SkillPrepareIn(BaseModel):
     skill: str = Field(min_length=1, max_length=60)
     needed: int = Field(default=1, ge=1, le=50)
+    inviteCode: str | None = None
 
 
 class AdminAiGenerateIn(BaseModel):
@@ -1001,7 +1393,7 @@ class AiSettingsIn(BaseModel):
 
 
 class InviteVerifyIn(BaseModel):
-    code: str = Field(min_length=3, max_length=32)
+    code: str = Field(min_length=3, max_length=512)
 
 
 class CommandIn(BaseModel):
@@ -1033,6 +1425,7 @@ class AttemptOut(BaseModel):
     candidateName: str
     profileId: str
     skill: str | None = None
+    idCheckId: str | None = None
     examTitle: str
     durationMs: int
     status: str
@@ -1042,6 +1435,9 @@ class AttemptOut(BaseModel):
     choiceCount: int | None
     writtenScore: float | None = None
     writtenScores: dict[str, float] = Field(default_factory=dict)
+    answeredCount: int = 0
+    wrongCount: int = 0
+    writtenCount: int = 0
     flagCount: int
     openFlagCount: int
     leftCount: int
@@ -1060,6 +1456,7 @@ class AttemptOut(BaseModel):
     liveAt: str | None = None
     roomScanReady: bool = False
     screenChunkCount: int = 0
+    encryptedShotsLocked: bool = False
     proctorMessage: str | None = None
     proctorMessageAt: str | None = None
     terminatedReason: str | None = None
@@ -1112,25 +1509,36 @@ def build_answer_sheet(
     if row["status"] == "in_progress":
         return []
     keys = row.keys()
-    skill_filter = normalize_skill_filter(row["skill"] if "skill" in keys else None)
-    if skill_filter:
-        q_rows = conn.execute(
-            "SELECT * FROM questions WHERE LOWER(skill) = LOWER(?) ORDER BY position, id",
-            (skill_filter,),
-        ).fetchall()
-    else:
-        q_rows = conn.execute("SELECT * FROM questions ORDER BY position, id").fetchall()
-    by_id = {q["id"]: q for q in q_rows}
-    ordered_rows: list[sqlite3.Row] = []
     raw_order = row["question_order_json"] if "question_order_json" in keys else None
+    ordered_ids: list[str] = []
     if raw_order:
         try:
             for item in json.loads(raw_order):
-                qid = item.get("id") if isinstance(item, dict) else None
-                if qid and qid in by_id:
-                    ordered_rows.append(by_id[qid])
+                if isinstance(item, dict) and item.get("id"):
+                    ordered_ids.append(str(item["id"]))
         except Exception:
-            ordered_rows = []
+            ordered_ids = []
+
+    if ordered_ids:
+        placeholders = ", ".join("?" for _ in ordered_ids)
+        q_rows = conn.execute(
+            f"SELECT * FROM questions WHERE id IN ({placeholders})",
+            tuple(ordered_ids),
+        ).fetchall()
+    else:
+        skill_filter = normalize_skill_filter(row["skill"] if "skill" in keys else None)
+        if skill_filter:
+            q_rows = conn.execute(
+                "SELECT * FROM questions WHERE LOWER(skill) = LOWER(?) ORDER BY position, id",
+                (skill_filter,),
+            ).fetchall()
+        else:
+            q_rows = conn.execute("SELECT * FROM questions ORDER BY position, id").fetchall()
+    by_id = {q["id"]: q for q in q_rows}
+    ordered_rows: list[sqlite3.Row] = []
+    for qid in ordered_ids:
+        if qid in by_id:
+            ordered_rows.append(by_id[qid])
     if not ordered_rows:
         ordered_rows = list(q_rows)
 
@@ -1197,16 +1605,17 @@ def build_answer_sheet(
     return sheet
 
 
-def close_if_expired(conn: sqlite3.Connection, attempt_id: str) -> None:
-    row = conn.execute("SELECT * FROM attempts WHERE id = ?", (attempt_id,)).fetchone()
+def close_if_expired(conn: sqlite3.Connection, attempt_id: str, row=None) -> bool:  # type: ignore[no-untyped-def]
+    if row is None:
+        row = conn.execute(f"SELECT {_ATTEMPT_META_COLS} FROM attempts WHERE id = ?", (attempt_id,)).fetchone()
     if row is None or row["status"] != "in_progress":
-        return
+        return False
     if "paused_at" in row.keys() and row["paused_at"]:
-        return
+        return False
     if "heartbeat_lost_at" in row.keys() and row["heartbeat_lost_at"]:
-        return
+        return False
     if now_utc() <= deadline_for(row):
-        return
+        return False
     answers = json.loads(row["answers_json"] or "{}")
     q_order = row["question_order_json"] if "question_order_json" in row.keys() else None
     correct, choice_count = score_answers(conn, answers, q_order)
@@ -1219,6 +1628,197 @@ def close_if_expired(conn: sqlite3.Connection, attempt_id: str) -> None:
         (now_iso(), correct, choice_count, attempt_id),
     )
     conn.commit()
+    return True
+
+
+def close_expired_in_progress(conn: sqlite3.Connection) -> None:
+    active_rows = conn.execute(
+        f"""
+        SELECT {_ATTEMPT_META_COLS}
+        FROM attempts
+        WHERE status = 'in_progress' AND paused_at IS NULL AND heartbeat_lost_at IS NULL
+        """
+    ).fetchall()
+    if not active_rows:
+        return
+    now = now_utc()
+    expired_rows = [row for row in active_rows if now > deadline_for(row)]
+    if not expired_rows:
+        return
+    key = choice_key(conn)
+    closed_at = now_iso()
+    for row in expired_rows:
+        answers = json.loads(row["answers_json"] or "{}")
+        q_order = row["question_order_json"] if "question_order_json" in row.keys() else None
+        allowed_ids: set[str] | None = None
+        if q_order:
+            try:
+                items = json.loads(q_order)
+                allowed_ids = {str(item["id"]) for item in items if isinstance(item, dict) and item.get("id")}
+            except Exception:
+                allowed_ids = None
+        scoped = {qid: expected for qid, expected in key.items() if allowed_ids is None or qid in allowed_ids}
+        correct = sum(1 for qid, expected in scoped.items() if answers.get(qid) == expected)
+        conn.execute(
+            """
+            UPDATE attempts
+            SET status = 'expired', submitted_at = ?, correct = ?, choice_count = ?
+            WHERE id = ?
+            """,
+            (closed_at, correct, len(scoped), row["id"]),
+        )
+    conn.commit()
+
+
+def _attempt_counts(
+    row,
+    answers: dict[str, str],
+    q_meta: dict[str, tuple[str, str, str]],
+    q_by_skill: dict[str, list[str]],
+    all_q_ids: list[str],
+) -> tuple[int, int, int]:
+    answered_count = sum(1 for val in answers.values() if str(val).strip())
+    qids: list[str] = []
+    raw_order = row["question_order_json"] if "question_order_json" in row.keys() else None
+    if raw_order:
+        try:
+            for item in json.loads(raw_order):
+                if isinstance(item, dict) and item.get("id"):
+                    qid = str(item["id"])
+                    if qid in q_meta:
+                        qids.append(qid)
+        except Exception:
+            qids = []
+    if not qids:
+        skill_filter = normalize_skill_filter(row["skill"] if "skill" in row.keys() else None)
+        qids = q_by_skill.get(skill_filter.lower(), []) if skill_filter else all_q_ids
+    written_count = sum(1 for qid in qids if q_meta[qid][0] == "written")
+    wrong_count = 0
+    if row["status"] != "in_progress":
+        for qid in qids:
+            kind, expected, _ = q_meta[qid]
+            if kind != "choice":
+                continue
+            given = str(answers.get(qid, "")).strip()
+            if given and expected and given != expected:
+                wrong_count += 1
+    return answered_count, wrong_count, written_count
+
+
+def _list_attempt_summaries(conn: sqlite3.Connection, limit: int | None = 250) -> list[AttemptOut]:
+    close_expired_in_progress(conn)
+    if limit is not None:
+        rows = conn.execute(
+            f"""
+            SELECT {_ATTEMPT_META_COLS}
+            FROM attempts
+            ORDER BY started_at DESC
+            LIMIT ?
+            """,
+            (max(1, min(limit, 1000)),),
+        ).fetchall()
+    else:
+        rows = conn.execute(
+            f"""
+            SELECT {_ATTEMPT_META_COLS}
+            FROM attempts
+            ORDER BY started_at DESC
+            """
+        ).fetchall()
+    if not rows:
+        return []
+
+    attempt_ids = [str(r["id"]) for r in rows]
+    placeholders = ", ".join("?" for _ in attempt_ids)
+    ev_rows = conn.execute(
+        f"SELECT attempt_id, signal, level, review FROM events WHERE attempt_id IN ({placeholders})",
+        tuple(attempt_ids),
+    ).fetchall()
+    events_by_attempt: dict[str, list[dict[str, object]]] = defaultdict(list)
+    for ev in ev_rows:
+        events_by_attempt[str(ev["attempt_id"])].append(
+            {
+                "signal": ev["signal"],
+                "level": ev["level"],
+                "review": ev["review"],
+            }
+        )
+
+    q_rows = conn.execute("SELECT id, kind, answer, skill FROM questions ORDER BY position, id").fetchall()
+    q_meta: dict[str, tuple[str, str, str]] = {}
+    q_by_skill: dict[str, list[str]] = defaultdict(list)
+    all_q_ids: list[str] = []
+    for qr in q_rows:
+        qid = str(qr["id"])
+        skill_key = str(qr["skill"] or "General").strip().lower()
+        q_meta[qid] = (str(qr["kind"]), str(qr["answer"] or "").strip(), skill_key)
+        q_by_skill[skill_key].append(qid)
+        all_q_ids.append(qid)
+
+    now = now_utc()
+    server_now = now.isoformat()
+    out: list[AttemptOut] = []
+    for row in rows:
+        aid = str(row["id"])
+        keys = row.keys()
+        ev_list = events_by_attempt.get(aid, [])
+        open_flags = sum(1 for ev in ev_list if ev["level"] in FLAG_LEVELS and not ev["review"])
+        flag_count = sum(1 for ev in ev_list if ev["level"] in FLAG_LEVELS)
+        left_count = sum(1 for ev in ev_list if ev["signal"] == "left_exam")
+        trust_score, risk_level = compute_trust_score(ev_list)
+        written_scores: dict[str, float] = (
+            json.loads(row["written_scores_json"] or "{}") if "written_scores_json" in keys else {}
+        )
+        written_total = round(sum(float(v) for v in written_scores.values()), 2) if written_scores else None
+        parsed_answers: dict[str, str] = json.loads(row["answers_json"] or "{}")
+        answered_count, wrong_count, written_count = _attempt_counts(row, parsed_answers, q_meta, q_by_skill, all_q_ids)
+        deadline = deadline_for(row)
+        out.append(
+            AttemptOut(
+                id=aid,
+                candidateName=row["candidate_name"],
+                profileId=row["profile_id"],
+                skill=row["skill"] if "skill" in keys else None,
+                examTitle=row["exam_title"],
+                durationMs=row["duration_ms"],
+                status=row["status"],
+                startedAt=row["started_at"],
+                submittedAt=row["submitted_at"],
+                correct=row["correct"],
+                choiceCount=row["choice_count"],
+                writtenScore=written_total,
+                writtenScores=written_scores,
+                answeredCount=answered_count,
+                wrongCount=wrong_count,
+                writtenCount=written_count,
+                flagCount=flag_count,
+                openFlagCount=open_flags,
+                leftCount=left_count,
+                eventCount=len(ev_list),
+                trustScore=trust_score,
+                riskLevel=risk_level,
+                serverNow=server_now,
+                deadlineAt=deadline.isoformat(),
+                remainingMs=remaining_for_row(row, now),
+                pausedByProctor=bool(row["paused_at"]) if "paused_at" in keys else False,
+                pausedByHeartbeat=bool(row["heartbeat_lost_at"]) if "heartbeat_lost_at" in keys else False,
+                extraMs=int(row["extra_ms"] or 0) if "extra_ms" in keys else 0,
+                liveAt=row["live_at"] if "live_at" in keys else None,
+                roomScanReady=bool(row["room_scan_path"]) if "room_scan_path" in keys else False,
+                screenChunkCount=0,
+                encryptedShotsLocked=False,
+                proctorMessage=row["proctor_message"] if "proctor_message" in keys else None,
+                proctorMessageAt=row["proctor_message_at"] if "proctor_message_at" in keys else None,
+                terminatedReason=row["terminated_reason"] if "terminated_reason" in keys else None,
+                idCheckId=row["id_check_id"] if "id_check_id" in keys else None,
+                candidateToken=None,
+                latestShot=None,
+                answers={},
+                answerSheet=[],
+                events=[],
+            )
+        )
+    return out
 
 
 def load_attempt(
@@ -1227,33 +1827,70 @@ def load_attempt(
     include_shot: bool = False,
     include_token: bool = False,
     include_results: bool = False,
+    pre_row=None,  # type: ignore[no-untyped-def]
+    skip_events: bool = False,
+    check_lifecycle: bool = True,
 ) -> AttemptOut:
-    apply_heartbeat_watch(conn, attempt_id)
-    close_if_expired(conn, attempt_id)
-    row = conn.execute("SELECT * FROM attempts WHERE id = ?", (attempt_id,)).fetchone()
+    cols = "*" if include_shot else _ATTEMPT_META_COLS
+    row = pre_row
+    if row is None or (include_shot and "live_face_shot" not in row.keys()):
+        row = conn.execute(f"SELECT {cols} FROM attempts WHERE id = ?", (attempt_id,)).fetchone()
     if row is None:
         raise HTTPException(status_code=404, detail="Attempt not found")
-    events = conn.execute(
-        """
-        SELECT id, signal, level, message, detail, at_ms, wall, review, shot
-        FROM events WHERE attempt_id = ? ORDER BY wall DESC
-        """,
-        (attempt_id,),
-    ).fetchall()
-    event_rows = [
-        {
-            "id": event["id"],
-            "signal": event["signal"],
-            "level": event["level"],
-            "message": event["message"],
-            "detail": event["detail"],
-            "at": event["at_ms"],
-            "wall": event["wall"],
-            "review": event["review"],
-            "shot": decrypt_shot(event["shot"]) if include_shot else None,
-        }
-        for event in events
-    ]
+    if check_lifecycle:
+        if apply_heartbeat_watch(conn, attempt_id, row=row):
+            row = conn.execute(f"SELECT {cols} FROM attempts WHERE id = ?", (attempt_id,)).fetchone()
+        if close_if_expired(conn, attempt_id, row=row):
+            row = conn.execute(f"SELECT {cols} FROM attempts WHERE id = ?", (attempt_id,)).fetchone()
+    if row is None:
+        raise HTTPException(status_code=404, detail="Attempt not found")
+    if skip_events:
+        events = []
+        event_rows: list[dict[str, object]] = []
+    elif include_shot:
+        events = conn.execute(
+            """
+            SELECT id, signal, level, message, detail, at_ms, wall, review, shot
+            FROM events WHERE attempt_id = ? ORDER BY wall DESC
+            """,
+            (attempt_id,),
+        ).fetchall()
+        event_rows = [
+            {
+                "id": event["id"],
+                "signal": event["signal"],
+                "level": event["level"],
+                "message": event["message"],
+                "detail": event["detail"],
+                "at": event["at_ms"],
+                "wall": event["wall"],
+                "review": event["review"],
+                "shot": decrypt_shot(event["shot"]),
+            }
+            for event in events
+        ]
+    else:
+        events = conn.execute(
+            """
+            SELECT id, signal, level, message, detail, at_ms, wall, review
+            FROM events WHERE attempt_id = ? ORDER BY wall DESC
+            """,
+            (attempt_id,),
+        ).fetchall()
+        event_rows = [
+            {
+                "id": event["id"],
+                "signal": event["signal"],
+                "level": event["level"],
+                "message": event["message"],
+                "detail": event["detail"],
+                "at": event["at_ms"],
+                "wall": event["wall"],
+                "review": event["review"],
+                "shot": None,
+            }
+            for event in events
+        ]
     open_flags = sum(1 for event in event_rows if event["level"] in FLAG_LEVELS and not event["review"])
     flag_count = sum(1 for event in event_rows if event["level"] in FLAG_LEVELS)
     left_count = sum(1 for event in event_rows if event["signal"] == "left_exam")
@@ -1262,12 +1899,37 @@ def load_attempt(
     deadline = deadline_for(row)
     latest = next((str(event["shot"]) for event in event_rows if event["shot"]), None) if include_shot else None
     keys = row.keys()
+    raw_live_face = row["live_face_shot"] if include_shot and "live_face_shot" in keys else None
+    raw_live_room = row["live_room_shot"] if include_shot and "live_room_shot" in keys else None
+    raw_live_screen = row["live_screen_shot"] if include_shot and "live_screen_shot" in keys else None
+    dec_live_face = decrypt_shot(raw_live_face) if raw_live_face else None
+    dec_live_room = decrypt_shot(raw_live_room) if raw_live_room else None
+    dec_live_screen = decrypt_shot(raw_live_screen) if raw_live_screen else None
+    locked_shots = False
+    if include_shot:
+        for raw_val, dec_val in (
+            (raw_live_face, dec_live_face),
+            (raw_live_room, dec_live_room),
+            (raw_live_screen, dec_live_screen),
+        ):
+            if isinstance(raw_val, str) and raw_val.startswith("enc:") and dec_val is None:
+                locked_shots = True
+                break
+        if not locked_shots:
+            for ev, raw_ev in zip(event_rows, events):
+                raw_shot = raw_ev["shot"]
+                if isinstance(raw_shot, str) and raw_shot.startswith("enc:") and ev["shot"] is None:
+                    locked_shots = True
+                    break
     written_scores: dict[str, float] = (
         json.loads(row["written_scores_json"] or "{}") if include_results and "written_scores_json" in keys else {}
     )
     written_total = round(sum(float(v) for v in written_scores.values()), 2) if (include_results and written_scores) else None
     parsed_answers: dict[str, str] = json.loads(row["answers_json"] or "{}") if include_results else {}
     sheet = build_answer_sheet(conn, row, parsed_answers, written_scores) if include_results else []
+    answered_count = sum(1 for val in parsed_answers.values() if str(val).strip()) if include_results else 0
+    wrong_count = sum(1 for item in sheet if item.result == "wrong")
+    written_count = sum(1 for item in sheet if item.kind == "written")
     return AttemptOut(
         id=row["id"],
         candidateName=row["candidate_name"],
@@ -1282,6 +1944,9 @@ def load_attempt(
         choiceCount=row["choice_count"] if include_results else None,
         writtenScore=written_total,
         writtenScores=written_scores,
+        answeredCount=answered_count,
+        wrongCount=wrong_count,
+        writtenCount=written_count,
         flagCount=flag_count,
         openFlagCount=open_flags,
         leftCount=left_count,
@@ -1294,9 +1959,9 @@ def load_attempt(
         pausedByProctor=bool(row["paused_at"]) if "paused_at" in keys else False,
         pausedByHeartbeat=bool(row["heartbeat_lost_at"]) if "heartbeat_lost_at" in keys else False,
         extraMs=int(row["extra_ms"] or 0) if "extra_ms" in keys else 0,
-        liveFaceShot=decrypt_shot(row["live_face_shot"]) if include_shot and "live_face_shot" in keys else None,
-        liveRoomShot=decrypt_shot(row["live_room_shot"]) if include_shot and "live_room_shot" in keys else None,
-        liveScreenShot=decrypt_shot(row["live_screen_shot"]) if include_shot and "live_screen_shot" in keys else None,
+        liveFaceShot=dec_live_face,
+        liveRoomShot=dec_live_room,
+        liveScreenShot=dec_live_screen,
         liveAt=row["live_at"] if include_shot and "live_at" in keys else None,
         roomScanReady=bool(row["room_scan_path"]) if "room_scan_path" in keys else False,
         screenChunkCount=int(
@@ -1304,9 +1969,11 @@ def load_attempt(
         )
         if include_shot
         else 0,
+        encryptedShotsLocked=locked_shots,
         proctorMessage=row["proctor_message"] if "proctor_message" in keys else None,
         proctorMessageAt=row["proctor_message_at"] if "proctor_message_at" in keys else None,
         terminatedReason=row["terminated_reason"] if "terminated_reason" in keys else None,
+        idCheckId=row["id_check_id"] if "id_check_id" in keys else None,
         candidateToken=row["candidate_token"] if include_token and "candidate_token" in keys else None,
         latestShot=latest,
         answers=parsed_answers,
@@ -1399,6 +2066,9 @@ def status_label(status: str) -> str:
 def validate_invite_row(row: sqlite3.Row | None) -> sqlite3.Row:
     if row is None:
         raise HTTPException(status_code=404, detail="Invite code not found")
+    keys = row.keys()
+    if "revoked" in keys and int(row["revoked"] or 0):
+        raise HTTPException(status_code=410, detail="Invite link has been revoked")
     if int(row["used_count"]) >= int(row["max_uses"]):
         raise HTTPException(status_code=409, detail="Invite code has already been used")
     if row["expires_at"] and now_utc() > parse_time(row["expires_at"]):
@@ -1406,10 +2076,34 @@ def validate_invite_row(row: sqlite3.Row | None) -> sqlite3.Row:
     return row
 
 
+def _resolve_invite_input(raw_code: str) -> str:
+    clean = raw_code.strip()
+    if clean.startswith("INV1."):
+        try:
+            payload = security.verify_token(SIGNING_SECRET, clean, "INV1")
+        except ValueError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        code = str(payload.get("code") or "").strip().upper()
+        if not code:
+            raise HTTPException(status_code=403, detail="Invite link missing code")
+        return code
+    if STRICT_SIGNED_INVITES:
+        raise HTTPException(status_code=403, detail="A signed assessment URL is required")
+    return clean.upper()
+
+
+def _sign_invite_row(code: str, expires_at: str | None) -> tuple[str, str]:
+    payload: dict[str, object] = {"code": code}
+    if expires_at:
+        payload["exp"] = int(parse_time(expires_at).timestamp())
+    tok = security.sign_token(SIGNING_SECRET, "INV1", payload)
+    url = security.build_invite_url(APP_URL, tok)
+    return tok, url
+
+
 @app.get("/api/health")
 def health() -> dict[str, object]:
-    with lock:
-        conn = connect()
+    with open_db() as conn:
         q_count = int(conn.execute("SELECT COUNT(*) AS n FROM questions WHERE assigned_to IS NULL").fetchone()["n"])
         total_count = int(conn.execute("SELECT COUNT(*) AS n FROM questions").fetchone()["n"])
         per_sitting = get_questions_per_sitting(conn)
@@ -1424,7 +2118,6 @@ def health() -> dict[str, object]:
             ORDER BY MIN(skill)
             """
         ).fetchall()
-        conn.close()
     ai_summary = ai_agent.provider_public_summary(ai_ov)
     return {
         "ok": True,
@@ -1432,6 +2125,7 @@ def health() -> dict[str, object]:
         "requireInvite": REQUIRE_INVITE,
         "requireDesktop": REQUIRE_DESKTOP,
         "requireIdCheck": REQUIRE_ID_CHECK,
+        "strictOnboarding": STRICT_ONBOARDING,
         "questionCount": q_count,
         "totalQuestionCount": total_count,
         "questionsPerSitting": per_sitting,
@@ -1450,7 +2144,7 @@ def health() -> dict[str, object]:
 
 @app.post("/api/auth/login")
 def login(body: LoginIn, request: Request) -> dict[str, str]:
-    client_key = request.client.host if request.client else "local"
+    client_key = security.real_client_ip(request)
     check_login_rate_limit(client_key)
     portal = (body.portal or "").strip().lower()
     role: str | None = None
@@ -1470,27 +2164,34 @@ def login(body: LoginIn, request: Request) -> dict[str, str]:
     if role is None:
         raise HTTPException(status_code=401, detail="The password is not correct")
     token = secrets.token_urlsafe(32)
-    with lock:
-        conn = connect()
+    with open_db() as conn:
         purge_expired_sessions(conn)
         conn.execute("INSERT INTO sessions (token, created_at, role) VALUES (?, ?, ?)", (token, now_iso(), role))
         record_audit(conn, role, "staff_login", client_key, f"{role.title()} session opened.")
         conn.commit()
-        conn.close()
     return {"token": token, "role": role}
 
 
 @app.post("/api/invites/verify")
-def verify_invite(body: InviteVerifyIn) -> dict[str, object]:
-    code = body.code.strip().upper()
-    with lock:
-        conn = connect()
+def verify_invite(body: InviteVerifyIn, request: Request) -> dict[str, object]:
+    client_ip = security.real_client_ip(request)
+    RATE_LIMITER.check(
+        "invite_verify",
+        client_ip,
+        INVITE_RATE_LIMIT,
+        300,
+        "Too many invite verification attempts. Wait a few minutes and try again.",
+    )
+    code = _resolve_invite_input(body.code)
+    with open_db() as conn:
         row = validate_invite_row(conn.execute("SELECT * FROM invites WHERE code = ?", (code,)).fetchone())
         ref_shot = decrypt_shot(row["ref_shot"])
-        conn.close()
+    inv_token, inv_url = _sign_invite_row(row["code"], row["expires_at"])
     return {
         "valid": True,
         "code": row["code"],
+        "inviteToken": inv_token,
+        "inviteUrl": inv_url,
         "candidateName": row["candidate_name"],
         "profileId": row["profile_id"],
         "skill": row["skill"] if "skill" in row.keys() else None,
@@ -1503,25 +2204,29 @@ def verify_invite(body: InviteVerifyIn) -> dict[str, object]:
 @app.get("/api/admin/invites")
 def list_invites(authorization: str | None = Header(default=None)) -> list[dict[str, object]]:
     require_staff(authorization)
-    with lock:
-        conn = connect()
+    with open_db() as conn:
         rows = conn.execute("SELECT * FROM invites ORDER BY created_at DESC").fetchall()
-        conn.close()
-    return [
-        {
-            "code": row["code"],
-            "candidateName": row["candidate_name"],
-            "profileId": row["profile_id"],
-            "skill": row["skill"] if "skill" in row.keys() else None,
-            "questionCount": row["question_count"] if "question_count" in row.keys() else None,
-            "hasRefShot": bool(row["ref_shot"]),
-            "maxUses": row["max_uses"],
-            "usedCount": row["used_count"],
-            "createdAt": row["created_at"],
-            "expiresAt": row["expires_at"],
-        }
-        for row in rows
-    ]
+    out: list[dict[str, object]] = []
+    for row in rows:
+        inv_token, inv_url = _sign_invite_row(row["code"], row["expires_at"])
+        out.append(
+            {
+                "code": row["code"],
+                "inviteToken": inv_token,
+                "inviteUrl": inv_url,
+                "candidateName": row["candidate_name"],
+                "profileId": row["profile_id"],
+                "skill": row["skill"] if "skill" in row.keys() else None,
+                "questionCount": row["question_count"] if "question_count" in row.keys() else None,
+                "hasRefShot": bool(row["ref_shot"]),
+                "maxUses": row["max_uses"],
+                "usedCount": row["used_count"],
+                "revoked": bool(row["revoked"]) if "revoked" in row.keys() else False,
+                "createdAt": row["created_at"],
+                "expiresAt": row["expires_at"],
+            }
+        )
+    return out
 
 
 @app.post("/api/admin/invites")
@@ -1531,14 +2236,13 @@ def create_invite(body: InviteIn, authorization: str | None = Header(default=Non
         raise HTTPException(status_code=400, detail="Unknown security profile")
     skill_val = normalize_skill_filter(body.skill)
     raw_shot = body.refShot if body.refShot and len(body.refShot) <= MAX_SHOT_BYTES * 2 else None
-    code = f"PA-{secrets.token_hex(2).upper()}-{secrets.token_hex(2).upper()}"
+    code = f"PA-{secrets.token_hex(2).upper()}-{secrets.token_hex(2).upper()}-{secrets.token_hex(2).upper()}"
     expires_at = (now_utc() + timedelta(hours=body.expiresHours)).isoformat()
-    with lock:
-        conn = connect()
+    with open_db() as conn:
         conn.execute(
             """
-            INSERT INTO invites (code, candidate_name, profile_id, skill, question_count, ref_shot, max_uses, used_count, created_at, expires_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
+            INSERT INTO invites (code, candidate_name, profile_id, skill, question_count, ref_shot, max_uses, used_count, revoked, created_at, expires_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?)
             """,
             (
                 code,
@@ -1554,9 +2258,11 @@ def create_invite(body: InviteIn, authorization: str | None = Header(default=Non
         )
         record_audit(conn, role, "invite_created", code, f"Profile {body.profileId}, skill {skill_val or 'All'}, count {body.questionCount or 'auto'}, max uses {body.maxUses}.")
         conn.commit()
-        conn.close()
+    inv_token, inv_url = _sign_invite_row(code, expires_at)
     return {
         "code": code,
+        "inviteToken": inv_token,
+        "inviteUrl": inv_url,
         "candidateName": body.candidateName.strip() if body.candidateName else None,
         "profileId": body.profileId,
         "skill": skill_val,
@@ -1564,25 +2270,37 @@ def create_invite(body: InviteIn, authorization: str | None = Header(default=Non
         "hasRefShot": bool(raw_shot),
         "maxUses": body.maxUses,
         "usedCount": 0,
+        "revoked": False,
         "expiresAt": expires_at,
     }
+
+
+@app.post("/api/admin/invites/{code}/revoke")
+def revoke_invite(code: str, authorization: str | None = Header(default=None)) -> dict[str, object]:
+    role = require_staff(authorization)
+    clean_code = code.strip().upper()
+    with open_db() as conn:
+        row = conn.execute("SELECT code FROM invites WHERE code = ?", (clean_code,)).fetchone()
+        if row is None:
+            raise HTTPException(status_code=404, detail="Invite code not found")
+        conn.execute("UPDATE invites SET revoked = 1 WHERE code = ?", (clean_code,))
+        record_audit(conn, role, "invite_revoked", clean_code, "Invite link revoked by staff.")
+        conn.commit()
+    return {"code": clean_code, "revoked": True}
 
 
 @app.get("/api/admin/settings")
 def get_admin_settings(authorization: str | None = Header(default=None)) -> dict[str, int]:
     require_staff(authorization)
-    with lock:
-        conn = connect()
+    with open_db() as conn:
         per_sitting = get_questions_per_sitting(conn)
-        conn.close()
     return {"questionsPerSitting": per_sitting}
 
 
 @app.put("/api/admin/settings")
 def update_admin_settings(body: SettingsIn, authorization: str | None = Header(default=None)) -> dict[str, int]:
     role = require_staff(authorization)
-    with lock:
-        conn = connect()
+    with open_db() as conn:
         conn.execute(
             """
             INSERT INTO settings (key, value)
@@ -1599,7 +2317,6 @@ def update_admin_settings(body: SettingsIn, authorization: str | None = Header(d
             f"Set questions per student sitting to {body.questionsPerSitting} (0 = all unused).",
         )
         conn.commit()
-        conn.close()
     return {"questionsPerSitting": body.questionsPerSitting}
 
 
@@ -1681,8 +2398,7 @@ def _update_ai_job_progress(job_id: str, message: str) -> None:
 def _run_ai_job(job_id: str, skill: str, requested_count: int, provider_override: str | None = None) -> None:
     overrides: dict[str, str] = {}
     try:
-        with lock:
-            conn = connect()
+        with open_db() as conn:
             overrides = load_ai_overrides(conn)
             if provider_override and provider_override in {"auto", *ai_agent.PROVIDER_IDS}:
                 overrides["ai_provider"] = provider_override
@@ -1691,7 +2407,6 @@ def _run_ai_job(job_id: str, skill: str, requested_count: int, provider_override
                 (skill,),
             ).fetchall()
             exclude_prompts = [str(r["prompt"]) for r in prompt_rows]
-            conn.close()
 
         result = ai_agent.generate_questions_with_ai(
             skill=skill,
@@ -1708,8 +2423,7 @@ def _run_ai_job(job_id: str, skill: str, requested_count: int, provider_override
         model_used = str(result["model"])
         _update_ai_job_progress(job_id, f"Generated {len(items)} {skill} Q&As, saving to database...")
 
-        with lock:
-            conn = connect()
+        with open_db() as conn:
             existing_ids = {str(r["id"]) for r in conn.execute("SELECT id FROM questions").fetchall()}
             next_pos = int(conn.execute("SELECT COALESCE(MAX(position), 0) + 1 AS n FROM questions").fetchone()["n"])
             rows_to_insert: list[tuple[object, ...]] = []
@@ -1777,7 +2491,6 @@ def _run_ai_job(job_id: str, skill: str, requested_count: int, provider_override
             )
             conn.commit()
             final_payload = _ai_job_out(conn, job_id)
-            conn.close()
         _publish_ai_job(final_payload)
     except Exception as exc:
         cfg_secrets = [
@@ -1786,8 +2499,7 @@ def _run_ai_job(job_id: str, skill: str, requested_count: int, provider_override
             if info.get("apiKey")
         ]
         safe_err = ai_agent.sanitize_error(exc, cfg_secrets)
-        with lock:
-            conn = connect()
+        with open_db() as conn:
             conn.execute(
                 """
                 UPDATE ai_jobs
@@ -1799,7 +2511,6 @@ def _run_ai_job(job_id: str, skill: str, requested_count: int, provider_override
             record_audit(conn, "ai_agent", "ai_generation_failed", skill, safe_err[:400])
             conn.commit()
             fail_payload = _ai_job_out(conn, job_id)
-            conn.close()
         _publish_ai_job(fail_payload)
 
 
@@ -1811,14 +2522,12 @@ def _enqueue_ai_job(
     force_new: bool = False,
 ) -> dict[str, object]:
     clean_skill = normalize_skill(skill)
-    with lock:
-        conn = connect()
+    with open_db() as conn:
         overrides = load_ai_overrides(conn)
         if provider_override and provider_override in {"auto", *ai_agent.PROVIDER_IDS}:
             overrides["ai_provider"] = provider_override
         summary = ai_agent.provider_public_summary(overrides)
         if not summary["anyConfigured"]:
-            conn.close()
             raise HTTPException(
                 status_code=400,
                 detail=(
@@ -1837,9 +2546,7 @@ def _enqueue_ai_job(
                 (clean_skill,),
             ).fetchone()
             if existing and (now_utc() - parse_time(existing["created_at"])) < timedelta(minutes=10):
-                out = _ai_job_out(conn, existing["id"])
-                conn.close()
-                return out
+                return _ai_job_out(conn, existing["id"])
 
         job_id = f"AIJOB-{uuid.uuid4().hex[:8].upper()}"
         now_str = now_iso()
@@ -1863,11 +2570,12 @@ def _enqueue_ai_job(
         record_audit(conn, actor, "ai_job_started", clean_skill, f"Started {job_id} for {requested_count} Q&As.")
         conn.commit()
         out = _ai_job_out(conn, job_id)
-        conn.close()
     _publish_ai_job(out)
 
     worker = Thread(target=_run_ai_job, args=(job_id, clean_skill, requested_count, provider_override), daemon=True)
-    _active_ai_threads.append(worker)
+    with _AI_THREAD_LOCK:
+        _active_ai_threads[:] = [t for t in _active_ai_threads if t.is_alive()]
+        _active_ai_threads.append(worker)
     worker.start()
     return out
 
@@ -1875,21 +2583,37 @@ def _enqueue_ai_job(
 @app.get("/api/skills/check")
 def check_skill_status(q: str = "") -> dict[str, object]:
     """Checks if a skill exists in DB and returns close matching skill suggestions."""
-    with lock:
-        conn = connect()
-        res = analyze_skill_in_db(conn, q)
-        conn.close()
-    return res
+    with open_db() as conn:
+        return analyze_skill_in_db(conn, q)
 
 
 @app.post("/api/skills/prepare")
-def prepare_skill_questions(body: SkillPrepareIn) -> dict[str, object]:
+def prepare_skill_questions(
+    body: SkillPrepareIn,
+    request: Request,
+    authorization: str | None = Header(default=None),
+) -> dict[str, object]:
     """Ensures unused Q&As exist for a skill; starts background AI creation if missing/exhausted."""
+    client_ip = security.real_client_ip(request)
+    RATE_LIMITER.check(
+        "skills_prepare",
+        client_ip,
+        CANDIDATE_FLOW_RATE_LIMIT,
+        300,
+        "Too many skill preparation requests. Wait a moment and try again.",
+    )
     skill_val = normalize_skill_filter(body.skill)
     if not skill_val:
         raise HTTPException(status_code=400, detail="Skill name is required")
-    with lock:
-        conn = connect()
+    is_staff = staff_signed_in(authorization)
+    with open_db() as conn:
+        if REQUIRE_INVITE and not is_staff:
+            if not body.inviteCode:
+                raise HTTPException(status_code=403, detail="A valid invite link or code is required")
+            inv_code = _resolve_invite_input(body.inviteCode)
+            inv_row = validate_invite_row(conn.execute("SELECT * FROM invites WHERE code = ?", (inv_code,)).fetchone())
+            if "skill" in inv_row.keys() and inv_row["skill"]:
+                skill_val = str(inv_row["skill"])
         check_info = analyze_skill_in_db(conn, skill_val)
         exact = check_info.get("exactMatch")
         canonical = check_info.get("canonicalMatch")
@@ -1906,7 +2630,6 @@ def prepare_skill_questions(body: SkillPrepareIn) -> dict[str, object]:
         per_sitting = get_questions_per_sitting(conn)
         overrides = load_ai_overrides(conn)
         cfg = ai_agent.resolve_ai_config(overrides)
-        conn.close()
 
     ai_default = int(cfg["defaultCount"])
     effective_target = min(per_sitting, ai_default) if per_sitting > 0 else ai_default
@@ -1928,12 +2651,10 @@ def prepare_skill_questions(body: SkillPrepareIn) -> dict[str, object]:
 def get_skill_job_status(job_id: str) -> dict[str, object]:
     with _AI_JOB_COND:
         entry = _AI_JOB_STATES.get(job_id)
-        if entry:
+        if entry and entry[1].get("status") in {"completed", "failed"}:
             return dict(entry[1])
-    with lock:
-        conn = connect()
+    with open_db() as conn:
         out = _ai_job_out(conn, job_id)
-        conn.close()
     _publish_ai_job(out)
     return out
 
@@ -1943,12 +2664,10 @@ def stream_skill_job_status(job_id: str) -> StreamingResponse:
     def _current() -> tuple[int, dict[str, object]]:
         with _AI_JOB_COND:
             entry = _AI_JOB_STATES.get(job_id)
-            if entry:
+            if entry and entry[1].get("status") in {"completed", "failed"}:
                 return entry[0], dict(entry[1])
-        with lock:
-            conn = connect()
+        with open_db() as conn:
             snap = _ai_job_out(conn, job_id)
-            conn.close()
         _publish_ai_job(snap)
         with _AI_JOB_COND:
             entry2 = _AI_JOB_STATES[job_id]
@@ -1959,10 +2678,12 @@ def stream_skill_job_status(job_id: str) -> StreamingResponse:
     def event_stream():
         ver = initial_ver
         snap = initial_snap
+        last_sig = (snap.get("status"), snap.get("message"), snap.get("generatedCount"), snap.get("error"))
         yield f"data: {json.dumps(snap)}\n\n"
         if snap.get("status") in {"completed", "failed"}:
             return
         deadline = time.monotonic() + 420.0
+        idle_ticks = 0
         while time.monotonic() < deadline:
             changed = False
             with _AI_JOB_COND:
@@ -1971,17 +2692,33 @@ def stream_skill_job_status(job_id: str) -> StreamingResponse:
                     ver, snap = entry[0], dict(entry[1])
                     changed = True
                 else:
-                    _AI_JOB_COND.wait(timeout=10.0)
+                    _AI_JOB_COND.wait(timeout=1.5)
                     entry = _AI_JOB_STATES.get(job_id)
                     if entry and entry[0] != ver:
                         ver, snap = entry[0], dict(entry[1])
                         changed = True
+            if not changed:
+                try:
+                    with open_db() as conn:
+                        db_snap = _ai_job_out(conn, job_id)
+                    sig = (db_snap.get("status"), db_snap.get("message"), db_snap.get("generatedCount"), db_snap.get("error"))
+                    if sig != last_sig:
+                        snap = db_snap
+                        _publish_ai_job(snap)
+                        changed = True
+                except Exception:
+                    pass
             if changed:
+                last_sig = (snap.get("status"), snap.get("message"), snap.get("generatedCount"), snap.get("error"))
                 yield f"data: {json.dumps(snap)}\n\n"
                 if snap.get("status") in {"completed", "failed"}:
                     return
+                idle_ticks = 0
             else:
-                yield ": keepalive\n\n"
+                idle_ticks += 1
+                if idle_ticks >= 6:
+                    idle_ticks = 0
+                    yield ": keepalive\n\n"
 
     return StreamingResponse(
         event_stream(),
@@ -1993,11 +2730,9 @@ def stream_skill_job_status(job_id: str) -> StreamingResponse:
 @app.get("/api/admin/ai-settings")
 def get_ai_settings(authorization: str | None = Header(default=None)) -> dict[str, object]:
     require_staff(authorization)
-    with lock:
-        conn = connect()
+    with open_db() as conn:
         overrides = load_ai_overrides(conn)
         jobs = conn.execute("SELECT * FROM ai_jobs ORDER BY created_at DESC LIMIT 15").fetchall()
-        conn.close()
     out = ai_agent.provider_public_summary(overrides)
     out["recentJobs"] = [
         {
@@ -2039,8 +2774,7 @@ def update_ai_settings(body: AiSettingsIn, authorization: str | None = Header(de
         "ai_custom_base_url": body.customBaseUrl,
         "ai_custom_model": body.customModel,
     }
-    with lock:
-        conn = connect()
+    with open_db() as conn:
         _upsert_setting(conn, "ai_provider", pref)
         _upsert_setting(conn, "ai_question_count", str(body.defaultCount))
         for k, raw in optional_fields.items():
@@ -2054,7 +2788,6 @@ def update_ai_settings(body: AiSettingsIn, authorization: str | None = Header(de
         record_audit(conn, role, "ai_settings_updated", pref, f"Updated AI agent provider={pref}, defaultCount={body.defaultCount}.")
         conn.commit()
         overrides = load_ai_overrides(conn)
-        conn.close()
     return ai_agent.provider_public_summary(overrides)
 
 
@@ -2081,8 +2814,7 @@ def release_assigned_questions(
     role = require_staff(authorization)
     qid = body.questionId.strip() if body.questionId else None
     skill_filter = normalize_skill_filter(body.skill)
-    with lock:
-        conn = connect()
+    with open_db() as conn:
         if qid:
             cur = conn.execute(
                 "UPDATE questions SET assigned_to = NULL, assigned_attempt_id = NULL, assigned_at = NULL WHERE id = ? AND assigned_to IS NOT NULL",
@@ -2104,17 +2836,14 @@ def release_assigned_questions(
         record_audit(conn, role, "questions_released", target, f"Released {released} assigned question(s).")
         conn.commit()
         rows = conn.execute("SELECT * FROM questions ORDER BY position, id").fetchall()
-        conn.close()
     return {"released": released, "questions": [question_out(row, True) for row in rows]}
 
 
 @app.get("/api/admin/audit")
 def list_audit_logs(authorization: str | None = Header(default=None)) -> list[dict[str, object]]:
     require_staff(authorization)
-    with lock:
-        conn = connect()
+    with open_db() as conn:
         rows = conn.execute("SELECT * FROM audit_logs ORDER BY created_at DESC LIMIT 120").fetchall()
-        conn.close()
     return [
         {
             "id": row["id"],
@@ -2135,8 +2864,7 @@ def list_questions(
 ) -> list[QuestionOut]:
     require_staff(authorization)
     skill_filter = normalize_skill_filter(skill)
-    with lock:
-        conn = connect()
+    with open_db() as conn:
         if skill_filter:
             rows = conn.execute(
                 "SELECT * FROM questions WHERE LOWER(skill) = LOWER(?) ORDER BY position, id",
@@ -2144,7 +2872,6 @@ def list_questions(
             ).fetchall()
         else:
             rows = conn.execute("SELECT * FROM questions ORDER BY position, id").fetchall()
-        conn.close()
     return [question_out(row, False) for row in rows]
 
 
@@ -2155,8 +2882,7 @@ def list_questions_staff(
 ) -> list[QuestionOut]:
     require_staff(authorization)
     skill_filter = normalize_skill_filter(skill)
-    with lock:
-        conn = connect()
+    with open_db() as conn:
         if skill_filter:
             rows = conn.execute(
                 "SELECT * FROM questions WHERE LOWER(skill) = LOWER(?) ORDER BY position, id",
@@ -2164,7 +2890,6 @@ def list_questions_staff(
             ).fetchall()
         else:
             rows = conn.execute("SELECT * FROM questions ORDER BY position, id").fetchall()
-        conn.close()
     return [question_out(row, True) for row in rows]
 
 
@@ -2173,12 +2898,10 @@ def create_question(body: QuestionIn, authorization: str | None = Header(default
     role = require_staff(authorization)
     check_question(body)
     skill_val = normalize_skill(body.skill)
-    with lock:
-        conn = connect()
+    with open_db() as conn:
         existing_ids = {r["id"] for r in conn.execute("SELECT id FROM questions").fetchall()}
         qid = body.id.strip() or make_question_slug(skill_val, body.prompt, existing_ids)
         if conn.execute("SELECT id FROM questions WHERE id = ?", (qid,)).fetchone():
-            conn.close()
             raise HTTPException(status_code=409, detail="A question with that id already exists")
         position = body.position or int(conn.execute("SELECT COALESCE(MAX(position), 0) + 1 AS n FROM questions").fetchone()["n"])
         conn.execute(
@@ -2191,7 +2914,6 @@ def create_question(body: QuestionIn, authorization: str | None = Header(default
         record_audit(conn, role, "question_created", qid, f"Skill {skill_val}, kind {body.kind}.")
         conn.commit()
         row = conn.execute("SELECT * FROM questions WHERE id = ?", (qid,)).fetchone()
-        conn.close()
     return question_out(row, True)
 
 
@@ -2200,10 +2922,8 @@ def update_question(question_id: str, body: QuestionIn, authorization: str | Non
     role = require_staff(authorization)
     check_question(body)
     skill_val = normalize_skill(body.skill)
-    with lock:
-        conn = connect()
+    with open_db() as conn:
         if conn.execute("SELECT id FROM questions WHERE id = ?", (question_id,)).fetchone() is None:
-            conn.close()
             raise HTTPException(status_code=404, detail="Question not found")
         conn.execute(
             """
@@ -2216,23 +2936,19 @@ def update_question(question_id: str, body: QuestionIn, authorization: str | Non
         record_audit(conn, role, "question_updated", question_id, f"Skill {skill_val}, kind {body.kind}.")
         conn.commit()
         row = conn.execute("SELECT * FROM questions WHERE id = ?", (question_id,)).fetchone()
-        conn.close()
     return question_out(row, True)
 
 
 @app.delete("/api/admin/questions/{question_id}")
 def delete_question(question_id: str, authorization: str | None = Header(default=None)) -> dict[str, str]:
     role = require_staff(authorization)
-    with lock:
-        conn = connect()
+    with open_db() as conn:
         row = conn.execute("SELECT id, skill FROM questions WHERE id = ?", (question_id,)).fetchone()
         if row is None:
-            conn.close()
             raise HTTPException(status_code=404, detail="Question not found")
         conn.execute("DELETE FROM questions WHERE id = ?", (question_id,))
         record_audit(conn, role, "question_deleted", question_id, f"Deleted from skill {row['skill']}.")
         conn.commit()
-        conn.close()
     return {"deleted": question_id}
 
 
@@ -2242,8 +2958,7 @@ def bulk_upload_questions(body: BulkQuestionsIn, authorization: str | None = Hea
     default_skill = normalize_skill(body.skill)
     prepared: list[tuple[str, str, str, str, list[dict[str, str]], str | None, int | None]] = []
 
-    with lock:
-        conn = connect()
+    with open_db() as conn:
         if body.replaceSkill and default_skill.lower() != "all":
             conn.execute("DELETE FROM questions WHERE LOWER(skill) = LOWER(?)", (default_skill,))
         existing_rows = conn.execute("SELECT id FROM questions").fetchall()
@@ -2269,8 +2984,6 @@ def bulk_upload_questions(body: BulkQuestionsIn, authorization: str | None = Hea
             try:
                 check_question(q_check)
             except HTTPException as exc:
-                conn.rollback()
-                conn.close()
                 raise HTTPException(status_code=400, detail=f"Row {idx}: {exc.detail}") from exc
 
             raw_id = item.id.strip()
@@ -2325,7 +3038,6 @@ def bulk_upload_questions(body: BulkQuestionsIn, authorization: str | None = Hea
         )
         conn.commit()
         rows = conn.execute("SELECT * FROM questions ORDER BY position, id").fetchall()
-        conn.close()
 
     return {
         "skill": default_skill,
@@ -2339,11 +3051,8 @@ def bulk_upload_questions(body: BulkQuestionsIn, authorization: str | None = Hea
 @app.get("/api/admin/summary", response_model=AdminSummary)
 def admin_summary(authorization: str | None = Header(default=None)) -> AdminSummary:
     require_staff(authorization)
-    with lock:
-        conn = connect()
-        ids = [row["id"] for row in conn.execute("SELECT id FROM attempts").fetchall()]
-        for attempt_id in ids:
-            close_if_expired(conn, attempt_id)
+    with open_db() as conn:
+        close_expired_in_progress(conn)
         rows = conn.execute(
             """
             SELECT id, candidate_name, exam_title, status, started_at, correct, choice_count
@@ -2351,7 +3060,6 @@ def admin_summary(authorization: str | None = Header(default=None)) -> AdminSumm
             ORDER BY started_at DESC
             """
         ).fetchall()
-        conn.close()
 
     grouped: dict[str, AdminCandidate] = {}
     submitted_sittings = 0
@@ -2410,39 +3118,27 @@ def csv_response(filename: str, header: list[str], rows: list[list[object]]) -> 
 @app.get("/api/admin/results.csv")
 def export_results(authorization: str | None = Header(default=None)) -> Response:
     role = require_proctor(authorization)
-    with lock:
-        conn = connect()
-        ids = [row["id"] for row in conn.execute("SELECT id FROM attempts").fetchall()]
-        for attempt_id in ids:
-            close_if_expired(conn, attempt_id)
-        rows = conn.execute(
-            """
-            SELECT id, candidate_name, exam_title, profile_id, status, started_at, submitted_at, correct, choice_count, written_scores_json
-            FROM attempts ORDER BY started_at DESC
-            """
-        ).fetchall()
-        export_rows: list[list[object]] = []
-        for row in rows:
-            attempt = load_attempt(conn, row["id"], include_results=True)
-            export_rows.append(
-                [
-                    row["id"],
-                    row["candidate_name"],
-                    row["exam_title"],
-                    row["profile_id"],
-                    row["status"],
-                    row["started_at"],
-                    row["submitted_at"] or "",
-                    row["correct"] if row["correct"] is not None else "",
-                    row["choice_count"] if row["choice_count"] is not None else "",
-                    attempt.writtenScore if attempt.writtenScore is not None else "",
-                    attempt.trustScore,
-                    attempt.riskLevel,
-                ]
-            )
+    with open_db() as conn:
+        summaries = _list_attempt_summaries(conn, limit=None)
+        export_rows = [
+            [
+                attempt.id,
+                attempt.candidateName,
+                attempt.examTitle,
+                attempt.profileId,
+                attempt.status,
+                attempt.startedAt,
+                attempt.submittedAt or "",
+                attempt.correct if attempt.correct is not None else "",
+                attempt.choiceCount if attempt.choiceCount is not None else "",
+                attempt.writtenScore if attempt.writtenScore is not None else "",
+                attempt.trustScore,
+                attempt.riskLevel,
+            ]
+            for attempt in summaries
+        ]
         record_audit(conn, role, "csv_exported", "results.csv", f"Exported {len(export_rows)} result rows.")
         conn.commit()
-        conn.close()
     return csv_response(
         "results.csv",
         ["Attempt", "Candidate", "Exam", "Profile", "Status", "Started", "Closed", "Correct", "Choices", "WrittenScore", "TrustScore", "Risk"],
@@ -2453,8 +3149,7 @@ def export_results(authorization: str | None = Header(default=None)) -> Response
 @app.get("/api/admin/events.csv")
 def export_events(authorization: str | None = Header(default=None)) -> Response:
     role = require_staff(authorization)
-    with lock:
-        conn = connect()
+    with open_db() as conn:
         rows = conn.execute(
             """
             SELECT e.attempt_id, a.candidate_name, e.signal, e.level, e.message, e.detail, e.wall, e.review
@@ -2465,7 +3160,6 @@ def export_events(authorization: str | None = Header(default=None)) -> Response:
         ).fetchall()
         record_audit(conn, role, "csv_exported", "events.csv", f"Exported {len(rows)} event rows.")
         conn.commit()
-        conn.close()
     return csv_response(
         "events.csv",
         ["Attempt", "Candidate", "Signal", "Level", "Message", "Detail", "Wall", "Review"],
@@ -2480,8 +3174,7 @@ def _maybe_replenish_skill(skill_val: str | None) -> None:
     if not AUTO_REPLENISH_AI or not skill_val:
         return
     try:
-        with lock:
-            conn = connect()
+        with open_db() as conn:
             avail = int(
                 conn.execute(
                     "SELECT COUNT(*) AS n FROM questions WHERE LOWER(skill) = LOWER(?) AND assigned_to IS NULL",
@@ -2492,7 +3185,6 @@ def _maybe_replenish_skill(skill_val: str | None) -> None:
             overrides = load_ai_overrides(conn)
             cfg = ai_agent.resolve_ai_config(overrides)
             summary = ai_agent.provider_public_summary(overrides)
-            conn.close()
 
         if not summary["anyConfigured"]:
             return
@@ -2506,12 +3198,90 @@ def _maybe_replenish_skill(skill_val: str | None) -> None:
         return
 
 
+def _consume_nonce(conn, nonce: str, kind: str) -> None:  # type: ignore[no-untyped-def]
+    clean = nonce.strip()
+    if not clean:
+        raise HTTPException(status_code=403, detail="Invalid onboarding verification nonce")
+    existing = conn.execute("SELECT 1 FROM used_nonces WHERE nonce = ?", (clean,)).fetchone()
+    if existing is not None:
+        raise HTTPException(status_code=409, detail="Onboarding verification token has already been used")
+    cur = conn.execute(
+        "INSERT INTO used_nonces (nonce, kind, used_at) VALUES (?, ?, ?) ON CONFLICT (nonce) DO NOTHING",
+        (clean, kind, now_iso()),
+    )
+    if getattr(cur, "rowcount", 1) == 0:
+        raise HTTPException(status_code=409, detail="Onboarding verification token has already been used")
+
+
+@app.post("/api/onboarding/attest")
+def attest_onboarding(body: OnboardingAttestIn, request: Request) -> dict[str, object]:
+    RATE_LIMITER.check(
+        "onboarding_attest",
+        security.real_client_ip(request),
+        CANDIDATE_FLOW_RATE_LIMIT,
+        300,
+        "Too many onboarding verification attempts. Wait a few minutes and try again.",
+    )
+    raw_invite = body.inviteCode.strip() if body.inviteCode else None
+    invite_code = _resolve_invite_input(raw_invite) if raw_invite else None
+    if REQUIRE_INVITE and not invite_code:
+        raise HTTPException(status_code=403, detail="An invite code is required to start this assessment")
+    candidate_name = body.candidateName.strip()
+    profile_id = body.profileId
+    with open_db() as conn:
+        if invite_code:
+            invite = validate_invite_row(conn.execute("SELECT * FROM invites WHERE code = ?", (invite_code,)).fetchone())
+            profile_id = invite["profile_id"]
+            if invite["candidate_name"]:
+                candidate_name = str(invite["candidate_name"])
+        if profile_id not in PROFILES:
+            raise HTTPException(status_code=400, detail="Unknown security level")
+        if (REQUIRE_INVITE or invite_code) and (profile_id == "practice" or body.profileId == "practice"):
+            raise HTTPException(status_code=403, detail="Practice mode is disabled for invited or protected assessments")
+        if profile_id != "practice":
+            if not body.faceMatched:
+                raise HTTPException(status_code=403, detail="Complete identity face matching before starting the assessment")
+            if REQUIRE_ID_CHECK and not body.idCheckId:
+                raise HTTPException(status_code=403, detail="Upload a PAN or Aadhaar card before this sitting")
+            if body.idCheckId:
+                id_row = conn.execute("SELECT * FROM id_checks WHERE id = ?", (body.idCheckId,)).fetchone()
+                if id_row is None or id_row["status"] != "approved":
+                    raise HTTPException(status_code=403, detail="The centre has not approved this ID check")
+                reused = conn.execute("SELECT id FROM attempts WHERE id_check_id = ? LIMIT 1", (body.idCheckId,)).fetchone()
+                if reused is not None:
+                    raise HTTPException(status_code=409, detail="This ID check was already used for another sitting")
+                expected_check_tok = id_row["check_token"] if "check_token" in id_row.keys() else None
+                if not expected_check_tok or not body.checkToken or not hmac.compare_digest(str(expected_check_tok), body.checkToken.strip()):
+                    raise HTTPException(status_code=403, detail="ID check verification token is missing or invalid")
+                if id_row["candidate_name"] and id_row["candidate_name"].strip().lower() != candidate_name.lower():
+                    raise HTTPException(status_code=403, detail="Candidate name does not match the verified ID check")
+            if body.roomSessionId:
+                rm_row = conn.execute("SELECT id, token FROM room_sessions WHERE id = ?", (body.roomSessionId,)).fetchone()
+                if rm_row is None:
+                    raise HTTPException(status_code=403, detail="Room camera session was not found")
+                if not body.roomToken or not hmac.compare_digest(str(rm_row["token"]), body.roomToken.strip()):
+                    raise HTTPException(status_code=403, detail="Room camera verification token is missing or invalid")
+    nonce = secrets.token_hex(12)
+    payload = {
+        "nonce": nonce,
+        "sub": candidate_name.lower(),
+        "profile": profile_id,
+        "invite": invite_code or "",
+        "idCheckId": body.idCheckId or "",
+        "exp": int(time.time()) + 600,
+    }
+    tok = security.sign_token(SIGNING_SECRET, "ONB1", payload)
+    return {"onboardingToken": tok, "expiresInSec": 600}
+
+
 @app.post("/api/attempts", response_model=AttemptOut)
 def create_attempt(
     body: AttemptIn,
+    request: Request,
     x_proctor_client: str | None = Header(default=None),
 ) -> AttemptOut:
-    invite_code = body.inviteCode.strip().upper() if body.inviteCode else None
+    raw_invite = body.inviteCode.strip() if body.inviteCode else None
+    invite_code = _resolve_invite_input(raw_invite) if raw_invite else None
     if REQUIRE_INVITE and not invite_code:
         raise HTTPException(status_code=403, detail="An invite code is required to start this assessment")
     attempt_id = f"PA-{uuid.uuid4().hex[:8].upper()}"
@@ -2520,71 +3290,101 @@ def create_attempt(
     skill_val = normalize_skill_filter(body.skill)
     limit_count: int | None = None
     candidate_name = body.candidateName.strip()
-    with lock:
-        conn = connect()
-        try:
-            if invite_code:
-                invite = validate_invite_row(conn.execute("SELECT * FROM invites WHERE code = ?", (invite_code,)).fetchone())
-                profile_id = invite["profile_id"]
-                if "skill" in invite.keys() and invite["skill"]:
-                    skill_val = invite["skill"]
-                if "question_count" in invite.keys() and invite["question_count"]:
-                    limit_count = int(invite["question_count"])
-                if invite["candidate_name"]:
-                    candidate_name = invite["candidate_name"]
-            if profile_id not in PROFILES:
-                raise HTTPException(status_code=400, detail="Unknown security level")
-            require_real_sitting_client(profile_id, x_proctor_client)
-            require_approved_id_check(conn, profile_id, body.idCheckId)
-            if invite_code:
-                conn.execute("UPDATE invites SET used_count = used_count + 1 WHERE code = ?", (invite_code,))
-            if skill_val:
-                check_info = analyze_skill_in_db(conn, skill_val)
-                exact = check_info.get("exactMatch")
-                canonical = check_info.get("canonicalMatch")
-                if exact and isinstance(exact, dict):
-                    skill_val = str(exact["skill"])
-                elif canonical and isinstance(canonical, dict):
-                    skill_val = str(canonical["skill"])
-            duration_ms = PROFILE_DURATION_MS[profile_id]
-            question_order = build_question_order(conn, attempt_id, candidate_name, skill_val, limit_count)
-            conn.execute(
-                """
-                INSERT INTO attempts (
-                  id, candidate_name, profile_id, skill, exam_title, duration_ms,
-                  status, started_at, candidate_token, invite_code, question_order_json, last_heartbeat_at,
-                  id_check_id, room_session_id
-                )
-                VALUES (?, ?, ?, ?, ?, ?, 'in_progress', ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    attempt_id,
-                    candidate_name,
-                    profile_id,
-                    skill_val,
-                    body.examTitle.strip(),
-                    duration_ms,
-                    now_iso(),
-                    candidate_token,
-                    invite_code,
-                    json.dumps(question_order),
-                    now_iso(),
-                    body.idCheckId,
-                    body.roomSessionId,
-                ),
+    ua_hash = security.fingerprint_user_agent(request)
+    with open_db() as conn:
+        if invite_code:
+            invite = validate_invite_row(conn.execute("SELECT * FROM invites WHERE code = ?", (invite_code,)).fetchone())
+            profile_id = invite["profile_id"]
+            if "skill" in invite.keys() and invite["skill"]:
+                skill_val = invite["skill"]
+            if "question_count" in invite.keys() and invite["question_count"]:
+                limit_count = int(invite["question_count"])
+            if invite["candidate_name"]:
+                candidate_name = invite["candidate_name"]
+        if profile_id not in PROFILES:
+            raise HTTPException(status_code=400, detail="Unknown security level")
+        if (REQUIRE_INVITE or invite_code) and (profile_id == "practice" or body.profileId == "practice"):
+            raise HTTPException(status_code=403, detail="Practice mode is disabled for invited or protected assessments")
+        require_real_sitting_client(profile_id, x_proctor_client, request=request)
+        require_approved_id_check(conn, profile_id, body.idCheckId, candidate_name=candidate_name)
+        if STRICT_ONBOARDING and profile_id != "practice":
+            if not body.onboardingToken:
+                raise HTTPException(status_code=403, detail="Complete pre-exam onboarding verification before starting")
+            try:
+                onb = security.verify_token(SIGNING_SECRET, body.onboardingToken, "ONB1")
+            except ValueError as exc:
+                raise HTTPException(status_code=403, detail=str(exc)) from exc
+            if (
+                str(onb.get("sub") or "") != candidate_name.strip().lower()
+                or str(onb.get("profile") or "") != profile_id
+                or str(onb.get("invite") or "") != (invite_code or "")
+                or ((REQUIRE_ID_CHECK or body.idCheckId) and str(onb.get("idCheckId") or "") != (body.idCheckId or ""))
+            ):
+                raise HTTPException(status_code=403, detail="Onboarding verification token does not match this candidate sitting")
+            _consume_nonce(conn, str(onb.get("nonce") or ""), "onboarding")
+        if invite_code:
+            cur = conn.execute(
+                "UPDATE invites SET used_count = used_count + 1 WHERE code = ? AND used_count < max_uses AND (revoked IS NULL OR revoked = 0)",
+                (invite_code,),
             )
-            if body.roomSessionId:
-                conn.execute(
-                    "UPDATE room_sessions SET attempt_id = ? WHERE id = ?",
-                    (attempt_id, body.roomSessionId),
-                )
-            conn.commit()
-            attempt = load_attempt(conn, attempt_id, include_token=True)
-        except Exception:
-            conn.rollback()
-            raise
-        finally:
-            conn.close()
+            if getattr(cur, "rowcount", 1) == 0:
+                raise HTTPException(status_code=409, detail="Invite code has already been used")
+        if skill_val:
+            check_info = analyze_skill_in_db(conn, skill_val)
+            exact = check_info.get("exactMatch")
+            canonical = check_info.get("canonicalMatch")
+            if exact and isinstance(exact, dict):
+                skill_val = str(exact["skill"])
+            elif canonical and isinstance(canonical, dict):
+                skill_val = str(canonical["skill"])
+        duration_ms = PROFILE_DURATION_MS[profile_id]
+        question_order = build_question_order(conn, attempt_id, candidate_name, skill_val, limit_count)
+        initial_room_shot: str | None = None
+        initial_live_at: str | None = None
+        if body.roomSessionId:
+            rm_initial = conn.execute(
+                "SELECT room_shot, updated_at FROM room_sessions WHERE id = ?",
+                (body.roomSessionId,),
+            ).fetchone()
+            if rm_initial is not None and rm_initial["room_shot"]:
+                initial_room_shot = rm_initial["room_shot"]
+                initial_live_at = rm_initial["updated_at"] or now_iso()
+        started_str = now_iso()
+        conn.execute(
+            """
+            INSERT INTO attempts (
+              id, candidate_name, profile_id, skill, exam_title, duration_ms,
+              status, started_at, candidate_token, invite_code, question_order_json, last_heartbeat_at,
+              id_check_id, room_session_id, live_room_shot, live_at, candidate_ua_hash
+            )
+            VALUES (?, ?, ?, ?, ?, ?, 'in_progress', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                attempt_id,
+                candidate_name,
+                profile_id,
+                skill_val,
+                body.examTitle.strip(),
+                duration_ms,
+                started_str,
+                candidate_token,
+                invite_code,
+                json.dumps(question_order),
+                started_str,
+                body.idCheckId,
+                body.roomSessionId,
+                initial_room_shot,
+                initial_live_at,
+                ua_hash,
+            ),
+        )
+        if body.roomSessionId:
+            conn.execute(
+                "UPDATE room_sessions SET attempt_id = ? WHERE id = ?",
+                (attempt_id, body.roomSessionId),
+            )
+        conn.commit()
+        attempt = load_attempt(conn, attempt_id, include_token=True)
     _maybe_replenish_skill(skill_val)
     return attempt
 
@@ -2592,29 +3392,36 @@ def create_attempt(
 @app.get("/api/attempts/{attempt_id}/questions", response_model=list[QuestionOut])
 def attempt_questions(
     attempt_id: str,
+    request: Request,
     authorization: str | None = Header(default=None),
     x_candidate_token: str | None = Header(default=None),
 ) -> list[QuestionOut]:
     is_staff = staff_signed_in(authorization)
-    with lock:
-        conn = connect()
-        row = conn.execute("SELECT * FROM attempts WHERE id = ?", (attempt_id,)).fetchone()
+    with open_db() as conn:
+        row = conn.execute(f"SELECT {_ATTEMPT_META_COLS} FROM attempts WHERE id = ?", (attempt_id,)).fetchone()
         if row is None:
-            conn.close()
             raise HTTPException(status_code=404, detail="Attempt not found")
         if not is_staff:
-            require_candidate(row, x_candidate_token)
-        skill_filter = normalize_skill_filter(row["skill"] if "skill" in row.keys() else None)
-        if skill_filter:
-            q_rows = conn.execute(
-                "SELECT * FROM questions WHERE LOWER(skill) = LOWER(?) ORDER BY position, id",
-                (skill_filter,),
-            ).fetchall()
+            require_candidate(row, x_candidate_token, request=request)
+        raw_order = row["question_order_json"] if "question_order_json" in row.keys() else None
+        if raw_order:
+            order_items = json.loads(raw_order)
+            qids = [str(item["id"]) for item in order_items if isinstance(item, dict) and item.get("id")]
+            if qids:
+                placeholders = ", ".join("?" for _ in qids)
+                q_rows = conn.execute(f"SELECT * FROM questions WHERE id IN ({placeholders})", tuple(qids)).fetchall()
+            else:
+                q_rows = []
         else:
-            q_rows = conn.execute("SELECT * FROM questions ORDER BY position, id").fetchall()
-        conn.close()
+            skill_filter = normalize_skill_filter(row["skill"] if "skill" in row.keys() else None)
+            if skill_filter:
+                q_rows = conn.execute(
+                    "SELECT * FROM questions WHERE LOWER(skill) = LOWER(?) ORDER BY position, id",
+                    (skill_filter,),
+                ).fetchall()
+            else:
+                q_rows = conn.execute("SELECT * FROM questions ORDER BY position, id").fetchall()
     by_id = {q["id"]: q for q in q_rows}
-    raw_order = row["question_order_json"] if "question_order_json" in row.keys() else None
     if not raw_order:
         return [question_out(q, is_staff) for q in q_rows]
     order_items = json.loads(raw_order)
@@ -2627,55 +3434,58 @@ def attempt_questions(
 
 
 @app.get("/api/attempts", response_model=list[AttemptOut])
-def list_attempts(authorization: str | None = Header(default=None)) -> list[AttemptOut]:
+def list_attempts(
+    limit: int = 250,
+    authorization: str | None = Header(default=None),
+) -> list[AttemptOut]:
     require_proctor(authorization)
-    with lock:
-        conn = connect()
-        ids = [row["id"] for row in conn.execute("SELECT id FROM attempts ORDER BY started_at DESC").fetchall()]
-        attempts = [load_attempt(conn, attempt_id, include_results=True) for attempt_id in ids]
-        conn.close()
-    return attempts
+    with open_db() as conn:
+        return _list_attempt_summaries(conn, limit=limit)
 
 
 @app.get("/api/attempts/{attempt_id}", response_model=AttemptOut)
 def get_attempt(
     attempt_id: str,
+    request: Request,
     authorization: str | None = Header(default=None),
     x_candidate_token: str | None = Header(default=None),
 ) -> AttemptOut:
     is_proctor = proctor_signed_in(authorization)
-    with lock:
-        conn = connect()
-        row = conn.execute("SELECT * FROM attempts WHERE id = ?", (attempt_id,)).fetchone()
+    cols = "*" if is_proctor else _ATTEMPT_META_COLS
+    with open_db() as conn:
+        row = conn.execute(f"SELECT {cols} FROM attempts WHERE id = ?", (attempt_id,)).fetchone()
         if row is None:
-            conn.close()
             raise HTTPException(status_code=404, detail="Attempt not found")
         if not is_proctor:
-            require_candidate(row, x_candidate_token)
-        attempt = load_attempt(conn, attempt_id, include_shot=is_proctor, include_results=is_proctor)
-        conn.close()
-    return attempt
+            require_candidate(row, x_candidate_token, request=request)
+        return load_attempt(
+            conn,
+            attempt_id,
+            include_shot=is_proctor,
+            include_results=is_proctor,
+            pre_row=row,
+        )
 
 
 @app.post("/api/attempts/{attempt_id}/heartbeat", response_model=AttemptOut)
 def heartbeat_attempt(
     attempt_id: str,
+    request: Request,
     x_candidate_token: str | None = Header(default=None),
 ) -> AttemptOut:
-    with lock:
-        conn = connect()
-        row = conn.execute("SELECT * FROM attempts WHERE id = ?", (attempt_id,)).fetchone()
+    with open_db() as conn:
+        row = conn.execute(f"SELECT {_ATTEMPT_META_COLS} FROM attempts WHERE id = ?", (attempt_id,)).fetchone()
         if row is None:
-            conn.close()
             raise HTTPException(status_code=404, detail="Attempt not found")
-        require_candidate(row, x_candidate_token)
+        require_candidate(row, x_candidate_token, request=request)
         if row["status"] == "in_progress":
-            conn.execute("UPDATE attempts SET last_heartbeat_at = ? WHERE id = ?", (now_iso(), attempt_id))
+            now_str = now_iso()
+            conn.execute("UPDATE attempts SET last_heartbeat_at = ? WHERE id = ?", (now_str, attempt_id))
             conn.commit()
-            apply_heartbeat_watch(conn, attempt_id)
-        attempt = load_attempt(conn, attempt_id)
-        conn.close()
-    return attempt
+            row = conn.execute(f"SELECT {_ATTEMPT_META_COLS} FROM attempts WHERE id = ?", (attempt_id,)).fetchone()
+            if apply_heartbeat_watch(conn, attempt_id, row=row):
+                row = None
+        return load_attempt(conn, attempt_id, pre_row=row, skip_events=True)
 
 
 def _clip_shot(value: str | None) -> str | None:
@@ -2685,14 +3495,19 @@ def _clip_shot(value: str | None) -> str | None:
 
 
 @app.post("/api/id-checks")
-def create_id_check(body: IdCheckIn) -> dict[str, object]:
+def create_id_check(body: IdCheckIn, request: Request) -> dict[str, object]:
+    RATE_LIMITER.check(
+        "id_check",
+        security.real_client_ip(request),
+        CANDIDATE_FLOW_RATE_LIMIT,
+        600,
+        "Too many ID verification attempts. Wait a few minutes and try again.",
+    )
     if not body.idShot or len(body.idShot) > MAX_SHOT_BYTES * 2:
         raise HTTPException(status_code=400, detail="Upload a clear photo of the PAN or Aadhaar card")
     overrides: dict[str, str] = {}
-    with lock:
-        conn = connect()
+    with open_db() as conn:
         overrides = load_ai_overrides(conn)
-        conn.close()
     try:
         analysis = id_proof.analyze_id_proof(body.idShot, overrides)
     except ValueError as exc:
@@ -2701,48 +3516,59 @@ def create_id_check(body: IdCheckIn) -> dict[str, object]:
     document_type = str(analysis.get("documentType") or "other")
     message = str(analysis.get("message") or "")
     check_id = f"ID-{uuid.uuid4().hex[:8].upper()}"
+    check_token = secrets.token_urlsafe(18)
     reviewed_at = now_iso()
-    with lock:
-        conn = connect()
+    invite_code = _resolve_invite_input(body.inviteCode) if body.inviteCode else None
+    with open_db() as conn:
         conn.execute(
             """
             INSERT INTO id_checks (
               id, candidate_name, invite_code, id_shot, status, created_at,
-              reviewed_at, reviewer, document_type, detect_reason
+              reviewed_at, reviewer, document_type, detect_reason, check_token
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, 'auto', ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, 'auto', ?, ?, ?)
             """,
             (
                 check_id,
                 body.candidateName.strip(),
-                body.inviteCode.strip().upper() if body.inviteCode else None,
+                invite_code,
                 encrypt_shot(body.idShot),
                 status,
                 now_iso(),
                 reviewed_at,
                 document_type,
                 message,
+                check_token,
             ),
         )
         conn.commit()
-        conn.close()
     return {
         "id": check_id,
         "status": status,
+        "checkToken": check_token,
         "documentType": document_type,
         "message": message,
     }
 
 
 @app.get("/api/id-checks/{check_id}")
-def get_id_check(check_id: str) -> dict[str, object]:
-    with lock:
-        conn = connect()
-        row = conn.execute("SELECT * FROM id_checks WHERE id = ?", (check_id,)).fetchone()
-        conn.close()
+def get_id_check(
+    check_id: str,
+    authorization: str | None = Header(default=None),
+    x_check_token: str | None = Header(default=None),
+) -> dict[str, object]:
+    with open_db() as conn:
+        row = conn.execute(
+            "SELECT id, candidate_name, status, created_at, reviewed_at, document_type, detect_reason, check_token FROM id_checks WHERE id = ?",
+            (check_id,),
+        ).fetchone()
     if row is None:
         raise HTTPException(status_code=404, detail="ID check not found")
     keys = row.keys()
+    if not staff_signed_in(authorization):
+        expected = row["check_token"] if "check_token" in keys else None
+        if not expected or not x_check_token or not hmac.compare_digest(str(expected), x_check_token.strip()):
+            raise HTTPException(status_code=401, detail="ID check access token required")
     return {
         "id": row["id"],
         "candidateName": row["candidate_name"],
@@ -2755,14 +3581,49 @@ def get_id_check(check_id: str) -> dict[str, object]:
 
 
 @app.get("/api/staff/id-checks")
-def list_id_checks(authorization: str | None = Header(default=None)) -> list[dict[str, object]]:
+def list_id_checks(
+    q: str | None = None,
+    limit: int = 120,
+    authorization: str | None = Header(default=None),
+) -> list[dict[str, object]]:
     require_staff(authorization)
-    with lock:
-        conn = connect()
-        rows = conn.execute("SELECT * FROM id_checks ORDER BY created_at DESC").fetchall()
-        conn.close()
-    return [
-        {
+    needle = (q or "").strip().lower()
+    capped = max(1, min(limit, 500))
+    with open_db() as conn:
+        if needle:
+            rows = conn.execute("SELECT * FROM id_checks ORDER BY created_at DESC").fetchall()
+        else:
+            rows = conn.execute("SELECT * FROM id_checks ORDER BY created_at DESC LIMIT ?", (capped,)).fetchall()
+        att_rows = conn.execute(
+            """
+            SELECT id, id_check_id, status, skill, profile_id, started_at
+            FROM attempts
+            WHERE id_check_id IS NOT NULL
+            ORDER BY started_at DESC
+            """
+        ).fetchall()
+    by_check: dict[str, object] = {}
+    for att in att_rows:
+        cid = str(att["id_check_id"] or "")
+        if cid and cid not in by_check:
+            by_check[cid] = att
+    out: list[dict[str, object]] = []
+    for row in rows:
+        att = by_check.get(str(row["id"]))
+        if needle:
+            hay = " ".join(
+                str(v or "")
+                for v in (
+                    row["id"],
+                    row["candidate_name"],
+                    row["invite_code"],
+                    att["id"] if att is not None else None,
+                    row["document_type"] if "document_type" in row.keys() else None,
+                )
+            ).lower()
+            if needle not in hay:
+                continue
+        item: dict[str, object] = {
             "id": row["id"],
             "candidateName": row["candidate_name"],
             "inviteCode": row["invite_code"],
@@ -2772,9 +3633,16 @@ def list_id_checks(authorization: str | None = Header(default=None)) -> list[dic
             "documentType": row["document_type"] if "document_type" in row.keys() else None,
             "message": row["detect_reason"] if "detect_reason" in row.keys() else None,
             "idShot": decrypt_shot(row["id_shot"]),
+            "attemptId": att["id"] if att is not None else None,
+            "attemptStatus": att["status"] if att is not None else None,
+            "attemptSkill": att["skill"] if att is not None else None,
+            "attemptProfile": att["profile_id"] if att is not None else None,
+            "attemptStartedAt": att["started_at"] if att is not None else None,
         }
-        for row in rows
-    ]
+        out.append(item)
+        if len(out) >= capped:
+            break
+    return out
 
 
 @app.post("/api/staff/id-checks/{check_id}/review")
@@ -2787,11 +3655,9 @@ def review_id_check(
     status = body.status.strip().lower()
     if status not in {"approved", "rejected"}:
         raise HTTPException(status_code=400, detail="Status must be approved or rejected")
-    with lock:
-        conn = connect()
-        row = conn.execute("SELECT * FROM id_checks WHERE id = ?", (check_id,)).fetchone()
+    with open_db() as conn:
+        row = conn.execute("SELECT id FROM id_checks WHERE id = ?", (check_id,)).fetchone()
         if row is None:
-            conn.close()
             raise HTTPException(status_code=404, detail="ID check not found")
         conn.execute(
             "UPDATE id_checks SET status = ?, reviewed_at = ?, reviewer = ? WHERE id = ?",
@@ -2799,22 +3665,26 @@ def review_id_check(
         )
         record_audit(conn, role, "id_check_review", check_id, f"ID check {status}.")
         conn.commit()
-        conn.close()
     return {"id": check_id, "status": status}
 
 
 @app.post("/api/room-sessions")
-def create_room_session() -> dict[str, str]:
+def create_room_session(request: Request) -> dict[str, str]:
+    RATE_LIMITER.check(
+        "room_session",
+        security.real_client_ip(request),
+        CANDIDATE_FLOW_RATE_LIMIT,
+        300,
+        "Too many room session requests. Wait a few minutes and try again.",
+    )
     session_id = f"RM-{uuid.uuid4().hex[:8].upper()}"
     token = secrets.token_urlsafe(18)
-    with lock:
-        conn = connect()
+    with open_db() as conn:
         conn.execute(
             "INSERT INTO room_sessions (id, token, created_at) VALUES (?, ?, ?)",
             (session_id, token, now_iso()),
         )
         conn.commit()
-        conn.close()
     return {"id": session_id, "token": token}
 
 
@@ -2827,34 +3697,39 @@ def post_room_frame(
     shot = _clip_shot(body.shot)
     if shot is None:
         raise HTTPException(status_code=400, detail="Room camera frame is missing or too large")
-    with lock:
-        conn = connect()
-        row = conn.execute("SELECT * FROM room_sessions WHERE id = ?", (session_id,)).fetchone()
+    now_str = now_iso()
+    with open_db() as conn:
+        row = conn.execute("SELECT id, token, attempt_id FROM room_sessions WHERE id = ?", (session_id,)).fetchone()
         if row is None or not x_room_token or not hmac.compare_digest(row["token"], x_room_token):
-            conn.close()
             raise HTTPException(status_code=401, detail="Room camera session is not valid")
         conn.execute(
             "UPDATE room_sessions SET room_shot = ?, updated_at = ? WHERE id = ?",
-            (shot, now_iso(), session_id),
+            (shot, now_str, session_id),
         )
         if row["attempt_id"]:
             conn.execute(
                 "UPDATE attempts SET live_room_shot = ?, live_at = ? WHERE id = ?",
-                (shot, now_iso(), row["attempt_id"]),
+                (shot, now_str, row["attempt_id"]),
             )
         conn.commit()
-        conn.close()
     return {"ok": True}
 
 
 @app.get("/api/room-sessions/{session_id}")
-def get_room_session(session_id: str) -> dict[str, object]:
-    with lock:
-        conn = connect()
-        row = conn.execute("SELECT id, room_shot, updated_at, attempt_id FROM room_sessions WHERE id = ?", (session_id,)).fetchone()
-        conn.close()
+def get_room_session(
+    session_id: str,
+    brief: bool = False,
+    authorization: str | None = Header(default=None),
+    x_room_token: str | None = Header(default=None),
+) -> dict[str, object]:
+    cols = "id, token, updated_at, attempt_id" if brief else "id, token, room_shot, updated_at, attempt_id"
+    with open_db() as conn:
+        row = conn.execute(f"SELECT {cols} FROM room_sessions WHERE id = ?", (session_id,)).fetchone()
     if row is None:
         raise HTTPException(status_code=404, detail="Room camera session not found")
+    if not staff_signed_in(authorization):
+        if not x_room_token or not hmac.compare_digest(str(row["token"]), x_room_token.strip()):
+            raise HTTPException(status_code=401, detail="Room camera session token required")
     fresh = False
     if row["updated_at"]:
         fresh = (now_utc() - parse_time(row["updated_at"])).total_seconds() < 8
@@ -2863,7 +3738,7 @@ def get_room_session(session_id: str) -> dict[str, object]:
         "live": fresh,
         "updatedAt": row["updated_at"],
         "attemptId": row["attempt_id"],
-        "shot": decrypt_shot(row["room_shot"]) if fresh else None,
+        "shot": (decrypt_shot(row["room_shot"]) if (fresh and not brief) else None),
     }
 
 
@@ -2871,18 +3746,18 @@ def get_room_session(session_id: str) -> dict[str, object]:
 def post_live_view(
     attempt_id: str,
     body: LiveIn,
+    request: Request,
     x_candidate_token: str | None = Header(default=None),
 ) -> AttemptOut:
-    with lock:
-        conn = connect()
-        row = conn.execute("SELECT * FROM attempts WHERE id = ?", (attempt_id,)).fetchone()
+    face = _clip_shot(body.faceShot)
+    room = _clip_shot(body.roomShot)
+    screen = _clip_shot(body.screenShot)
+    with open_db() as conn:
+        row = conn.execute(f"SELECT {_ATTEMPT_META_COLS} FROM attempts WHERE id = ?", (attempt_id,)).fetchone()
         if row is None:
-            conn.close()
             raise HTTPException(status_code=404, detail="Attempt not found")
-        require_candidate(row, x_candidate_token)
-        face = _clip_shot(body.faceShot)
-        room = _clip_shot(body.roomShot)
-        screen = _clip_shot(body.screenShot)
+        require_candidate(row, x_candidate_token, request=request)
+        now_str = now_iso()
         conn.execute(
             """
             UPDATE attempts
@@ -2892,30 +3767,23 @@ def post_live_view(
                 live_at = ?
             WHERE id = ?
             """,
-            (face, room, screen, now_iso(), attempt_id),
+            (face, room, screen, now_str, attempt_id),
         )
         conn.commit()
-        attempt = load_attempt(conn, attempt_id)
-        conn.close()
-    return attempt
+        return load_attempt(conn, attempt_id, pre_row=row, skip_events=True, check_lifecycle=False)
 
 
-@app.post("/api/attempts/{attempt_id}/screen")
-async def post_screen_chunk(
+def _save_screen_chunk_sync(
     attempt_id: str,
+    payload: bytes,
     request: Request,
-    x_candidate_token: str | None = Header(default=None),
+    x_candidate_token: str | None,
 ) -> dict[str, object]:
-    payload = await request.body()
-    if not payload or len(payload) > MAX_CLIP_BYTES:
-        raise HTTPException(status_code=400, detail="Screen recording chunk is missing or too large")
-    with lock:
-        conn = connect()
-        row = conn.execute("SELECT * FROM attempts WHERE id = ?", (attempt_id,)).fetchone()
+    with open_db() as conn:
+        row = conn.execute(f"SELECT {_ATTEMPT_META_COLS} FROM attempts WHERE id = ?", (attempt_id,)).fetchone()
         if row is None:
-            conn.close()
             raise HTTPException(status_code=404, detail="Attempt not found")
-        require_candidate(row, x_candidate_token)
+        require_candidate(row, x_candidate_token, request=request)
         seq_row = conn.execute(
             "SELECT COALESCE(MAX(seq), 0) AS n FROM screen_chunks WHERE attempt_id = ?",
             (attempt_id,),
@@ -2930,8 +3798,39 @@ async def post_screen_chunk(
             (attempt_id, seq, str(path), now_iso()),
         )
         conn.commit()
-        conn.close()
     return {"seq": seq}
+
+
+@app.post("/api/attempts/{attempt_id}/screen")
+async def post_screen_chunk(
+    attempt_id: str,
+    request: Request,
+    x_candidate_token: str | None = Header(default=None),
+) -> dict[str, object]:
+    payload = await request.body()
+    if not payload or len(payload) > MAX_CLIP_BYTES:
+        raise HTTPException(status_code=400, detail="Screen recording chunk is missing or too large")
+    return await run_in_threadpool(_save_screen_chunk_sync, attempt_id, payload, request, x_candidate_token)
+
+
+def _save_room_scan_sync(
+    attempt_id: str,
+    payload: bytes,
+    request: Request,
+    x_candidate_token: str | None,
+) -> dict[str, object]:
+    with open_db() as conn:
+        row = conn.execute(f"SELECT {_ATTEMPT_META_COLS} FROM attempts WHERE id = ?", (attempt_id,)).fetchone()
+        if row is None:
+            raise HTTPException(status_code=404, detail="Attempt not found")
+        require_candidate(row, x_candidate_token, request=request)
+        folder = RECORDINGS_DIR / attempt_id
+        folder.mkdir(parents=True, exist_ok=True)
+        path = folder / "room-scan.webm"
+        path.write_bytes(payload)
+        conn.execute("UPDATE attempts SET room_scan_path = ? WHERE id = ?", (str(path), attempt_id))
+        conn.commit()
+    return {"ok": True}
 
 
 @app.post("/api/attempts/{attempt_id}/room-scan")
@@ -2943,21 +3842,7 @@ async def post_room_scan(
     payload = await request.body()
     if not payload or len(payload) > MAX_CLIP_BYTES:
         raise HTTPException(status_code=400, detail="Room scan is missing or too large")
-    with lock:
-        conn = connect()
-        row = conn.execute("SELECT * FROM attempts WHERE id = ?", (attempt_id,)).fetchone()
-        if row is None:
-            conn.close()
-            raise HTTPException(status_code=404, detail="Attempt not found")
-        require_candidate(row, x_candidate_token)
-        folder = RECORDINGS_DIR / attempt_id
-        folder.mkdir(parents=True, exist_ok=True)
-        path = folder / "room-scan.webm"
-        path.write_bytes(payload)
-        conn.execute("UPDATE attempts SET room_scan_path = ? WHERE id = ?", (str(path), attempt_id))
-        conn.commit()
-        conn.close()
-    return {"ok": True}
+    return await run_in_threadpool(_save_room_scan_sync, attempt_id, payload, request, x_candidate_token)
 
 
 @app.get("/api/attempts/{attempt_id}/screen/{seq}")
@@ -2965,84 +3850,74 @@ def get_screen_chunk(
     attempt_id: str,
     seq: int,
     authorization: str | None = Header(default=None),
-) -> Response:
+) -> FileResponse:
     require_proctor(authorization)
-    with lock:
-        conn = connect()
+    with open_db() as conn:
         row = conn.execute(
             "SELECT path FROM screen_chunks WHERE attempt_id = ? AND seq = ?",
             (attempt_id, seq),
         ).fetchone()
-        conn.close()
     if row is None or not Path(row["path"]).is_file():
         raise HTTPException(status_code=404, detail="Screen recording chunk not found")
-    return Response(Path(row["path"]).read_bytes(), media_type="video/webm")
+    return FileResponse(Path(row["path"]), media_type="video/webm")
 
 
 @app.get("/api/attempts/{attempt_id}/room-scan")
-def get_room_scan(attempt_id: str, authorization: str | None = Header(default=None)) -> Response:
+def get_room_scan(attempt_id: str, authorization: str | None = Header(default=None)) -> FileResponse:
     require_proctor(authorization)
-    with lock:
-        conn = connect()
+    with open_db() as conn:
         row = conn.execute("SELECT room_scan_path FROM attempts WHERE id = ?", (attempt_id,)).fetchone()
-        conn.close()
     if row is None or not row["room_scan_path"] or not Path(row["room_scan_path"]).is_file():
         raise HTTPException(status_code=404, detail="Room scan not found")
-    return Response(Path(row["room_scan_path"]).read_bytes(), media_type="video/webm")
+    return FileResponse(Path(row["room_scan_path"]), media_type="video/webm")
 
 
 @app.put("/api/attempts/{attempt_id}/answers", response_model=AttemptOut)
 def save_answers(
     attempt_id: str,
     body: AnswersIn,
+    request: Request,
     x_candidate_token: str | None = Header(default=None),
 ) -> AttemptOut:
-    with lock:
-        conn = connect()
-        close_if_expired(conn, attempt_id)
-        row = conn.execute("SELECT * FROM attempts WHERE id = ?", (attempt_id,)).fetchone()
+    with open_db() as conn:
+        row = conn.execute(f"SELECT {_ATTEMPT_META_COLS} FROM attempts WHERE id = ?", (attempt_id,)).fetchone()
         if row is None:
-            conn.close()
             raise HTTPException(status_code=404, detail="Attempt not found")
-        require_candidate(row, x_candidate_token)
-        if row["status"] != "in_progress":
-            conn.close()
+        require_candidate(row, x_candidate_token, request=request)
+        if close_if_expired(conn, attempt_id, row=row):
             raise HTTPException(status_code=409, detail="Attempt is already closed")
-        apply_heartbeat_watch(conn, attempt_id)
-        row = conn.execute("SELECT * FROM attempts WHERE id = ?", (attempt_id,)).fetchone()
+        if row["status"] != "in_progress":
+            raise HTTPException(status_code=409, detail="Attempt is already closed")
+        if apply_heartbeat_watch(conn, attempt_id, row=row):
+            row = conn.execute(f"SELECT {_ATTEMPT_META_COLS} FROM attempts WHERE id = ?", (attempt_id,)).fetchone()
         if "paused_at" in row.keys() and row["paused_at"]:
-            conn.close()
             raise HTTPException(status_code=409, detail="Exam is currently paused by the proctor")
         if "heartbeat_lost_at" in row.keys() and row["heartbeat_lost_at"]:
-            conn.close()
             raise HTTPException(status_code=409, detail="Exam is paused because the session server lost contact")
         if now_utc() > deadline_for(row):
-            conn.close()
             raise HTTPException(status_code=409, detail="The server deadline has passed")
-        conn.execute("UPDATE attempts SET answers_json = ? WHERE id = ?", (json.dumps(body.answers), attempt_id))
+        answers_str = json.dumps(body.answers)
+        conn.execute("UPDATE attempts SET answers_json = ? WHERE id = ?", (answers_str, attempt_id))
         conn.commit()
-        attempt = load_attempt(conn, attempt_id)
-        conn.close()
-    return attempt
+        return load_attempt(conn, attempt_id, skip_events=True, check_lifecycle=False)
 
 
 @app.post("/api/attempts/{attempt_id}/events", response_model=AttemptOut)
 def add_event(
     attempt_id: str,
     body: EventIn,
+    request: Request,
     x_candidate_token: str | None = Header(default=None),
 ) -> AttemptOut:
     if not body.id.strip() or not body.signal.strip() or not body.level.strip():
         raise HTTPException(status_code=400, detail="Event id, signal, and level are required")
     raw_shot = body.shot if body.shot and len(body.shot) <= MAX_SHOT_BYTES else None
     stored_shot = encrypt_shot(raw_shot)
-    with lock:
-        conn = connect()
-        row = conn.execute("SELECT * FROM attempts WHERE id = ?", (attempt_id,)).fetchone()
+    with open_db() as conn:
+        row = conn.execute(f"SELECT {_ATTEMPT_META_COLS} FROM attempts WHERE id = ?", (attempt_id,)).fetchone()
         if row is None:
-            conn.close()
             raise HTTPException(status_code=404, detail="Attempt not found")
-        require_candidate(row, x_candidate_token)
+        require_candidate(row, x_candidate_token, request=request)
         conn.execute(
             """
             INSERT INTO events (id, attempt_id, signal, level, message, detail, at_ms, wall, shot)
@@ -3051,10 +3926,31 @@ def add_event(
             """,
             (body.id, attempt_id, body.signal, body.level, body.message, body.detail, body.at, body.wall, stored_shot),
         )
+        if AUTO_LOCK_STRIKES and row["status"] == "in_progress" and body.level in FLAG_LEVELS:
+            max_strikes = PROFILE_MAX_STRIKES.get(row["profile_id"])
+            paused_now = row["paused_at"] if "paused_at" in row.keys() else None
+            if max_strikes and not paused_now:
+                open_row = conn.execute(
+                    "SELECT COUNT(*) AS n FROM events WHERE attempt_id = ? AND level IN ('flag', 'live') AND (review IS NULL OR review = '')",
+                    (attempt_id,),
+                ).fetchone()
+                open_count = int(open_row["n"]) if open_row is not None else 0
+                if open_count >= max_strikes:
+                    now = now_utc()
+                    now_str = now.isoformat()
+                    wall_ms = int(now.timestamp() * 1000)
+                    msg = f"Exam auto-paused: {open_count} integrity flags reached the {max_strikes}-strike limit."
+                    conn.execute(
+                        "UPDATE attempts SET paused_at = ?, proctor_message = ?, proctor_message_at = ? WHERE id = ?",
+                        (now_str, msg, now_str, attempt_id),
+                    )
+                    conn.execute(
+                        "INSERT INTO events (id, attempt_id, signal, level, message, detail, at_ms, wall) VALUES (?, ?, ?, ?, ?, ?, 0, ?) ON CONFLICT (id) DO NOTHING",
+                        (f"auto_paused-{wall_ms}", attempt_id, "auto_paused", "log", "Exam auto-paused after maximum strikes.", msg, wall_ms),
+                    )
+                    record_audit(conn, "system", "auto_pause", attempt_id, msg)
         conn.commit()
-        attempt = load_attempt(conn, attempt_id)
-        conn.close()
-    return attempt
+        return load_attempt(conn, attempt_id)
 
 
 @app.post("/api/attempts/{attempt_id}/events/{event_id}/review", response_model=AttemptOut)
@@ -3067,21 +3963,17 @@ def review_event(
     role = require_proctor(authorization)
     if body.status not in {"reviewed", "dismissed"}:
         raise HTTPException(status_code=400, detail="Review must be reviewed or dismissed")
-    with lock:
-        conn = connect()
+    with open_db() as conn:
         row = conn.execute(
             "SELECT id, signal FROM events WHERE id = ? AND attempt_id = ?",
             (event_id, attempt_id),
         ).fetchone()
         if row is None:
-            conn.close()
             raise HTTPException(status_code=404, detail="Event not found")
         conn.execute("UPDATE events SET review = ? WHERE id = ?", (body.status, event_id))
         record_audit(conn, role, f"event_{body.status}", attempt_id, f"Event {row['signal']} ({event_id}) marked {body.status}.")
         conn.commit()
-        attempt = load_attempt(conn, attempt_id, include_shot=True, include_results=True)
-        conn.close()
-    return attempt
+        return load_attempt(conn, attempt_id, include_shot=True, include_results=True)
 
 
 @app.post("/api/attempts/{attempt_id}/command", response_model=AttemptOut)
@@ -3094,15 +3986,13 @@ def proctor_command(
     action = body.action.strip().lower()
     if action not in {"warn", "pause", "resume", "extend", "terminate"}:
         raise HTTPException(status_code=400, detail="Unsupported proctor command")
-    with lock:
-        conn = connect()
-        close_if_expired(conn, attempt_id)
-        row = conn.execute("SELECT * FROM attempts WHERE id = ?", (attempt_id,)).fetchone()
+    with open_db() as conn:
+        row = conn.execute(f"SELECT {_ATTEMPT_META_COLS} FROM attempts WHERE id = ?", (attempt_id,)).fetchone()
         if row is None:
-            conn.close()
             raise HTTPException(status_code=404, detail="Attempt not found")
+        if close_if_expired(conn, attempt_id, row=row):
+            raise HTTPException(status_code=409, detail="Attempt is already closed")
         if row["status"] != "in_progress":
-            conn.close()
             raise HTTPException(status_code=409, detail="Attempt is already closed")
 
         now = now_utc()
@@ -3172,9 +4062,7 @@ def proctor_command(
             record_audit(conn, role, "proctor_terminate", attempt_id, reason)
 
         conn.commit()
-        attempt = load_attempt(conn, attempt_id, include_shot=True, include_results=True)
-        conn.close()
-    return attempt
+        return load_attempt(conn, attempt_id, include_shot=True, include_results=True)
 
 
 @app.post("/api/attempts/{attempt_id}/grade", response_model=AttemptOut)
@@ -3189,11 +4077,9 @@ def grade_attempt(
         if score < 0 or score > 10:
             raise HTTPException(status_code=400, detail="Written score must be between 0 and 10")
         cleaned[qid] = round(float(score), 2)
-    with lock:
-        conn = connect()
+    with open_db() as conn:
         row = conn.execute("SELECT id FROM attempts WHERE id = ?", (attempt_id,)).fetchone()
         if row is None:
-            conn.close()
             raise HTTPException(status_code=404, detail="Attempt not found")
         conn.execute(
             "UPDATE attempts SET written_scores_json = ? WHERE id = ?",
@@ -3201,29 +4087,25 @@ def grade_attempt(
         )
         record_audit(conn, role, "attempt_graded", attempt_id, f"Written scores updated: {cleaned}")
         conn.commit()
-        attempt = load_attempt(conn, attempt_id, include_shot=True, include_results=True)
-        conn.close()
-    return attempt
+        return load_attempt(conn, attempt_id, include_shot=True, include_results=True)
 
 
 @app.post("/api/attempts/{attempt_id}/submit", response_model=AttemptOut)
 def submit_attempt(
     attempt_id: str,
     body: AnswersIn,
+    request: Request,
     x_candidate_token: str | None = Header(default=None),
 ) -> AttemptOut:
-    with lock:
-        conn = connect()
-        close_if_expired(conn, attempt_id)
-        row = conn.execute("SELECT * FROM attempts WHERE id = ?", (attempt_id,)).fetchone()
+    with open_db() as conn:
+        row = conn.execute(f"SELECT {_ATTEMPT_META_COLS} FROM attempts WHERE id = ?", (attempt_id,)).fetchone()
         if row is None:
-            conn.close()
             raise HTTPException(status_code=404, detail="Attempt not found")
-        require_candidate(row, x_candidate_token)
+        require_candidate(row, x_candidate_token, request=request)
+        if close_if_expired(conn, attempt_id, row=row):
+            return load_attempt(conn, attempt_id)
         if row["status"] != "in_progress":
-            attempt = load_attempt(conn, attempt_id)
-            conn.close()
-            return attempt
+            return load_attempt(conn, attempt_id, pre_row=row, skip_events=True)
         late = now_utc() > deadline_for(row)
         answers = json.loads(row["answers_json"] or "{}") if late else body.answers
         q_order = row["question_order_json"] if "question_order_json" in row.keys() else None
@@ -3237,9 +4119,7 @@ def submit_attempt(
             (json.dumps(answers), "expired" if late else "submitted", now_iso(), correct, choice_count, attempt_id),
         )
         conn.commit()
-        attempt = load_attempt(conn, attempt_id)
-        conn.close()
-    return attempt
+        return load_attempt(conn, attempt_id)
 
 
 if __name__ == "__main__":

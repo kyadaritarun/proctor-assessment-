@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { playAlertChime } from "./alertTone";
 import {
   attemptQuestions,
+  attestOnboarding,
   checkServer,
   createAttempt,
   getAttempt,
@@ -10,7 +11,6 @@ import {
   postEvent,
   postLiveView,
   postRoomScan,
-  postRoomFrame,
   postScreenChunk,
   prepareSkill,
   saveAnswers,
@@ -88,6 +88,30 @@ function formatMs(ms: number): string {
   return `${String(minutes).padStart(2, "0")}:${String(seconds).padStart(2, "0")}`;
 }
 
+function normalizeInviteInput(raw: string): string {
+  const clean = raw.trim();
+  if (!clean) return "";
+  return clean.startsWith("INV1.") ? clean : clean.toUpperCase();
+}
+
+function readInviteFromUrl(): string {
+  try {
+    const searchParams = new URLSearchParams(window.location.search);
+    const fromSearch = searchParams.get("invite");
+    if (fromSearch) return fromSearch.trim();
+    const hash = window.location.hash;
+    const qIdx = hash.indexOf("?");
+    if (qIdx >= 0) {
+      const hashParams = new URLSearchParams(hash.slice(qIdx));
+      const fromHash = hashParams.get("invite");
+      if (fromHash) return fromHash.trim();
+    }
+  } catch {
+    // Ignore malformed query params.
+  }
+  return "";
+}
+
 function useHash(): string {
   const [hash, setHash] = useState(window.location.hash);
   useEffect(() => {
@@ -100,14 +124,14 @@ function useHash(): string {
 
 export function App() {
   const hash = useHash();
-  if (hash === "#/proctor") {
+  if (hash === "#/proctor" || hash.startsWith("#/proctor?") || hash.startsWith("#/proctor/")) {
     return (
       <StaffGate title="Proctor console" portal="proctor">
         <ProctorConsole />
       </StaffGate>
     );
   }
-  if (hash === "#/admin") {
+  if (hash === "#/admin" || hash.startsWith("#/admin?") || hash.startsWith("#/admin/")) {
     return (
       <StaffGate title="Admin panel" portal="admin">
         <AdminPanel />
@@ -124,6 +148,7 @@ function CandidateRoom() {
   const [phase, setPhase] = useState<Phase>("start");
   const [name, setName] = useState("");
   const [inviteCode, setInviteCode] = useState("");
+  const [inviteLockedFromUrl, setInviteLockedFromUrl] = useState(false);
   const [inviteInfo, setInviteInfo] = useState<InviteVerifyOut | null>(null);
   const [inviteError, setInviteError] = useState("");
   const [requireInvite, setRequireInvite] = useState(false);
@@ -132,6 +157,7 @@ function CandidateRoom() {
   const [screenShareNonce, setScreenShareNonce] = useState(0);
   const [requireIdCheck, setRequireIdCheck] = useState(true);
   const [idCheckId, setIdCheckId] = useState("");
+  const [idCheckToken, setIdCheckToken] = useState("");
   const [roomReady, setRoomReady] = useState<RoomReady | null>(null);
   const [screenLost, setScreenLost] = useState(false);
   const [screenShareError, setScreenShareError] = useState("");
@@ -276,7 +302,7 @@ function CandidateRoom() {
   }, [phase, refreshHealth]);
 
   useEffect(() => {
-    const saved = localStorage.getItem(ATTEMPT_KEY);
+    const saved = sessionStorage.getItem(ATTEMPT_KEY);
     if (!saved) {
       setRestoring(false);
       return;
@@ -306,7 +332,7 @@ function CandidateRoom() {
         setPhase("done");
       })
       .catch(() => {
-        localStorage.removeItem(ATTEMPT_KEY);
+        sessionStorage.removeItem(ATTEMPT_KEY);
         setCandidateToken("");
       })
       .finally(() => setRestoring(false));
@@ -350,7 +376,7 @@ function CandidateRoom() {
         }
       }
     };
-    const id = window.setInterval(() => void pull(), 3_000);
+    const id = window.setInterval(() => void pull(), 4_000);
     return () => window.clearInterval(id);
   }, [phase, attemptId]);
 
@@ -377,36 +403,46 @@ function CandidateRoom() {
         setScreenLost(true);
         postDesk("screen_share_off", "flag", "Share the exam screen to continue.", "Screen sharing stopped.");
       });
-      screenRecorderRef.current = recordStream(opened, 5000, (blob) => {
+      screenRecorderRef.current = recordStream(opened, 10_000, (blob) => {
         void postScreenChunk(attemptId, blob).catch(() => undefined);
       });
     };
-    void startShare().catch((error) => {
-      setScreenLost(true);
-      setScreenShareError(error instanceof Error && error.message ? error.message : ENTIRE_SCREEN_MESSAGE);
-      postDesk("screen_share_off", "flag", "Share the entire screen to continue.", "Screen sharing was not started.");
-    });
-    const liveId = window.setInterval(() => {
+    const pushLive = () => {
+      if (stopped) return;
       const faceShot = snapVideo(examVideoRef.current);
       const screenShot = snapVideo(screenVideoRef.current, 480, 270);
-      void postLiveView(attemptId, { faceShot, screenShot }).catch(() => undefined);
       const sessionId = roomSessionRef.current;
+      const rToken = roomTokenRef.current;
       const localRoomShot = snapVideo(roomVideoRef.current);
-      if (localRoomShot && sessionId && roomTokenRef.current) {
-        void postRoomFrame(sessionId, roomTokenRef.current, localRoomShot).catch(() => undefined);
+      if (faceShot || localRoomShot || screenShot) {
+        void postLiveView(attemptId, {
+          faceShot,
+          roomShot: localRoomShot,
+          screenShot,
+        }).catch(() => undefined);
       }
-      if (sessionId) {
-        void getRoomSession(sessionId)
+      if (localRoomShot) {
+        setRoomLost(false);
+        setRoomShot(localRoomShot);
+      } else if (sessionId) {
+        void getRoomSession(sessionId, rToken || undefined)
           .then((session) => {
             setRoomLost(!session.live);
-            setRoomShot(session.shot ?? localRoomShot ?? "");
-            if (session.shot) void postLiveView(attemptId, { roomShot: session.shot }).catch(() => undefined);
+            if (session.shot) setRoomShot(session.shot);
           })
           .catch(() => setRoomLost(true));
-      } else if (localRoomShot) {
-        setRoomShot(localRoomShot);
       }
-    }, 2000);
+    };
+    void startShare()
+      .then(() => {
+        window.setTimeout(pushLive, 500);
+      })
+      .catch((error) => {
+        setScreenLost(true);
+        setScreenShareError(error instanceof Error && error.message ? error.message : ENTIRE_SCREEN_MESSAGE);
+        postDesk("screen_share_off", "flag", "Share the entire screen to continue.", "Screen sharing was not started.");
+      });
+    const liveId = window.setInterval(pushLive, 3_500);
     return () => {
       stopped = true;
       window.clearInterval(liveId);
@@ -755,8 +791,8 @@ function CandidateRoom() {
     setNotice("Flag limit reached. A reviewer will decide. The exam stays open.");
   }, [phase, integrity.strikes, profile.maxStrikes]);
 
-  async function applyInviteCode(rawCode?: string) {
-    const code = (rawCode ?? inviteCode).trim().toUpperCase();
+  const applyInviteCode = useCallback(async (rawCode?: string) => {
+    const code = normalizeInviteInput(rawCode ?? inviteCode);
     setInviteError("");
     if (!code) {
       setInviteInfo(null);
@@ -766,6 +802,7 @@ function CandidateRoom() {
     try {
       const info = await verifyInvite(code);
       setInviteInfo(info);
+      setInviteCode(info.code);
       setProfileId(info.profileId);
       if (info.skill) setSelectedSkill(info.skill);
       if (info.candidateName) setName(info.candidateName);
@@ -776,16 +813,30 @@ function CandidateRoom() {
       setInviteError(error instanceof Error ? error.message : "Invalid invite code.");
       return false;
     }
-  }
+  }, [inviteCode]);
+
+  useEffect(() => {
+    const urlInvite = readInviteFromUrl();
+    if (!urlInvite) return;
+    setInviteLockedFromUrl(true);
+    setInviteCode(urlInvite);
+    const cleanUrl = `${window.location.pathname}${window.location.hash}`;
+    window.history.replaceState(null, "", cleanUrl || "/");
+    void applyInviteCode(urlInvite);
+  }, [applyInviteCode]);
 
   async function handleCheckInContinue() {
     setInviteError("");
     setAiReadyNote("");
-    if (inviteCode.trim() && (!inviteInfo || inviteInfo.code !== inviteCode.trim().toUpperCase())) {
+    const normalizedInput = normalizeInviteInput(inviteCode);
+    const alreadyVerified =
+      inviteInfo &&
+      (normalizedInput === inviteInfo.code || normalizedInput === inviteInfo.inviteToken);
+    if (normalizedInput && !alreadyVerified) {
       const ok = await applyInviteCode();
       if (!ok) return;
     }
-    if (requireInvite && !inviteInfo) {
+    if ((requireInvite || inviteLockedFromUrl) && !inviteInfo) {
       setInviteError("A valid invite code is required before continuing.");
       return;
     }
@@ -815,7 +866,7 @@ function CandidateRoom() {
     }
 
     try {
-      const prep = await prepareSkill(targetSkill, 1);
+      const prep = await prepareSkill(targetSkill, 1, inviteInfo?.inviteToken ?? inviteInfo?.code);
       if (!inviteInfo?.skill && prep.skill) {
         setSelectedSkill(prep.skill);
       }
@@ -852,15 +903,32 @@ function CandidateRoom() {
     }
     const fsRequest = !desktop ? enterBrowserExamLock() : Promise.resolve(true);
     try {
+      const inviteCredential = inviteInfo?.inviteToken ?? inviteInfo?.code;
+      let onboardingToken: string | undefined;
+      if (profile.id !== "practice") {
+        const attested = await attestOnboarding({
+          candidateName: name.trim(),
+          profileId: profile.id,
+          inviteCode: inviteCredential,
+          skill: effectiveSkill || undefined,
+          idCheckId: idCheckId || undefined,
+          checkToken: idCheckToken || undefined,
+          roomSessionId: sittingRoom?.roomSessionId,
+          roomToken: sittingRoom?.roomToken,
+          faceMatched: Boolean(verified?.result.matched),
+        });
+        onboardingToken = attested.onboardingToken;
+      }
       const created = await createAttempt({
         candidateName: name.trim(),
         profileId: profile.id,
         skill: effectiveSkill || undefined,
         examTitle: EXAM_TITLE,
         durationMs: profile.durationMs,
-        inviteCode: inviteInfo?.code,
+        inviteCode: inviteCredential,
         idCheckId: idCheckId || undefined,
         roomSessionId: sittingRoom?.roomSessionId,
+        onboardingToken,
       });
       if (created.candidateToken) {
         setCandidateToken(created.candidateToken);
@@ -905,7 +973,7 @@ function CandidateRoom() {
       anchorRef.current = { perf: performance.now(), remaining: created.remainingMs };
       setRemaining(created.remainingMs);
       setAttemptId(created.id);
-      localStorage.setItem(ATTEMPT_KEY, created.id);
+      sessionStorage.setItem(ATTEMPT_KEY, created.id);
       setQuestions(loadedQuestions);
       setIndex(0);
       setAnswers({});
@@ -956,7 +1024,7 @@ function CandidateRoom() {
           : "The session server did not open this exam. Start the Python server, then try again.";
       if (effectiveSkill && /assigned|no questions found/i.test(msg)) {
         try {
-          const prep = await prepareSkill(effectiveSkill, 1);
+          const prep = await prepareSkill(effectiveSkill, 1, inviteInfo?.inviteToken ?? inviteInfo?.code);
           if (prep.status === "processing") {
             setAiTargetStep("exam");
             setAiJob(prep);
@@ -1018,8 +1086,10 @@ function CandidateRoom() {
     offlineStreakRef.current = 0;
     lastProctorMsgAtRef.current = null;
     syncQueueRef.current?.clear();
-    localStorage.removeItem(ATTEMPT_KEY);
+    sessionStorage.removeItem(ATTEMPT_KEY);
     setCandidateToken("");
+    setIdCheckId("");
+    setIdCheckToken("");
     setAnswers({});
     setQuestions([]);
     setDeskEvents([]);
@@ -1028,6 +1098,7 @@ function CandidateRoom() {
     setConnectionLost(false);
     setIdStatus("unverified");
     setInviteCode("");
+    setInviteLockedFromUrl(false);
     setInviteInfo(null);
     setInviteError("");
     setSelectedSkill("");
@@ -1400,16 +1471,18 @@ function CandidateRoom() {
               </label>
               <div className="invite-row">
                 <label className="field">
-                  <span>{requireInvite ? "Invite code (required)" : "Invite code (optional)"}</span>
+                  <span>{requireInvite || inviteLockedFromUrl ? "Invite link / code (locked)" : "Invite code (optional)"}</span>
                   <input
                     type="text"
                     placeholder="e.g. PA-1A2B-3C4D"
                     value={inviteCode}
-                    maxLength={24}
+                    maxLength={512}
+                    disabled={inviteLockedFromUrl}
                     onChange={(event) => {
-                      setInviteCode(event.target.value.toUpperCase());
+                      const next = event.target.value;
+                      setInviteCode(next.startsWith("INV1.") ? next : next.toUpperCase());
                       setInviteError("");
-                      if (!event.target.value.trim()) {
+                      if (!next.trim()) {
                         setInviteInfo(null);
                         setProfileId(DEFAULT_PROFILE);
                       }
@@ -1419,7 +1492,7 @@ function CandidateRoom() {
                 <button
                   type="button"
                   className="quiet"
-                  disabled={!inviteCode.trim() || serverOk !== true}
+                  disabled={!inviteCode.trim() || serverOk !== true || (inviteLockedFromUrl && Boolean(inviteInfo))}
                   onClick={() => void applyInviteCode()}
                 >
                   Apply code
@@ -1604,7 +1677,7 @@ function CandidateRoom() {
                 >
                   {aiJob ? `Processing ${aiJob.skill}...` : "Continue"}
                 </button>
-                {!desktop ? (
+                {!desktop && !requireInvite && !inviteInfo && !inviteLockedFromUrl ? (
                   <button
                     type="button"
                     className="quiet"
@@ -1625,9 +1698,10 @@ function CandidateRoom() {
             <>
               <IdCheckStep
                 candidateName={name.trim()}
-                inviteCode={inviteInfo?.code}
-                onApproved={(checkId) => {
+                inviteCode={inviteInfo?.inviteToken ?? inviteInfo?.code}
+                onApproved={(checkId, checkToken) => {
                   setIdCheckId(checkId);
+                  setIdCheckToken(checkToken ?? "");
                   continueAfterIdRef.current = true;
                   setPhase("start");
                 }}

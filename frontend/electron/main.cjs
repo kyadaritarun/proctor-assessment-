@@ -1,3 +1,4 @@
+const crypto = require("node:crypto");
 const fs = require("node:fs");
 const http = require("node:http");
 const https = require("node:https");
@@ -53,8 +54,7 @@ let localServer = null;
 let examLocked = false;
 let allowClose = false;
 
-function resolveBackendUrl() {
-  if (process.env.PROCTOR_API_URL) return process.env.PROCTOR_API_URL;
+function readProctorConfig() {
   const candidates = [
     path.join(path.dirname(process.execPath), "proctor-config.json"),
     path.join(__dirname, "..", "proctor-config.json"),
@@ -62,21 +62,54 @@ function resolveBackendUrl() {
   for (const candidate of candidates) {
     try {
       if (!fs.existsSync(candidate)) continue;
-      const parsed = JSON.parse(fs.readFileSync(candidate, "utf8"));
-      if (typeof parsed.apiUrl === "string" && parsed.apiUrl.trim()) {
-        return parsed.apiUrl.trim();
-      }
+      return JSON.parse(fs.readFileSync(candidate, "utf8"));
     } catch {
       // Ignore malformed optional config file.
     }
   }
+  return null;
+}
+
+function resolveBackendUrl() {
+  if (process.env.PROCTOR_API_URL) return process.env.PROCTOR_API_URL;
+  const parsed = readProctorConfig();
+  if (parsed && typeof parsed.apiUrl === "string" && parsed.apiUrl.trim()) {
+    return parsed.apiUrl.trim();
+  }
   return "http://127.0.0.1:8000";
+}
+
+function resolveDesktopSecret() {
+  const envSecret = (process.env.PROCTOR_DESKTOP_SECRET || "").trim();
+  if (envSecret) return envSecret;
+  const parsed = readProctorConfig();
+  if (parsed && typeof parsed.desktopSecret === "string" && parsed.desktopSecret.trim()) {
+    return parsed.desktopSecret.trim();
+  }
+  return "";
+}
+
+function signDesktopHeaders(method, pathname) {
+  const clientHdr = `desktop/${app.getVersion()}`;
+  const out = { "x-proctor-client": clientHdr };
+  const secret = resolveDesktopSecret();
+  if (secret) {
+    const ts = String(Math.floor(Date.now() / 1000));
+    const msg = `${clientHdr}|${ts}|${(method || "GET").toUpperCase()}|${pathname}`;
+    out["x-proctor-client-ts"] = ts;
+    out["x-proctor-client-sig"] = crypto.createHmac("sha256", secret).update(msg).digest("hex");
+  }
+  return out;
 }
 
 function proxyApiRequest(req, res, apiBase) {
   const target = new URL(req.url || "/", apiBase);
   const client = target.protocol === "https:" ? https : http;
-  const headers = { ...req.headers, host: target.host, "x-proctor-client": `desktop/${app.getVersion()}` };
+  const headers = {
+    ...req.headers,
+    host: target.host,
+    ...signDesktopHeaders(req.method, target.pathname),
+  };
   const upstream = client.request(
     target,
     { method: req.method, headers },

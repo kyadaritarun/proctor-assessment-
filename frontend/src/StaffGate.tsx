@@ -1,5 +1,6 @@
 import { useEffect, useState, type ReactNode } from "react";
 import { login, setStaffToken, staffTokenValue, type StaffPortal } from "./api";
+import { UI } from "./ui";
 
 export function StaffGate({
   title,
@@ -24,16 +25,16 @@ export function StaffGate({
   if (token) return children;
 
   return (
-    <div className="kiosk">
-      <section className="sheet login-sheet">
-        <header className="sheet-head">
-          <div>
-            <p className="mark">Proctor Assessment</p>
-            <h1>{title}</h1>
-          </div>
+    <div className="min-h-screen grid place-items-center bg-slate-100 p-4">
+      <section className="w-full max-w-md overflow-hidden rounded-xl border border-slate-200 bg-white shadow-sm">
+        <header className="bg-[#0e2744] px-6 py-5 text-white">
+          <p className="text-[11px] font-bold uppercase tracking-widest text-slate-300/80">
+            Proctor Assessment
+          </p>
+          <h1 className="mt-1 text-xl font-bold">{title}</h1>
         </header>
         <form
-          className="sheet-body"
+          className="grid gap-4 p-6"
           onSubmit={(event) => {
             event.preventDefault();
             setError("");
@@ -45,15 +46,27 @@ export function StaffGate({
               .catch(() => setError("That password did not open the staff pages."));
           }}
         >
-          <p>Staff sign-in is required before candidate records can be opened.</p>
-          <label className="field">
-            <span>Password</span>
-            <input type="password" value={password} autoComplete="current-password" onChange={(event) => setPassword(event.target.value)} />
+          <p className="text-sm text-slate-600">
+            Staff sign-in is required before candidate records can be opened.
+          </p>
+          <label className={UI.field}>
+            <span className={UI.label}>Password</span>
+            <input
+              type="password"
+              className={UI.input}
+              value={password}
+              autoComplete="current-password"
+              onChange={(event) => setPassword(event.target.value)}
+            />
           </label>
-          {error ? <p className="error">{error}</p> : null}
-          <div className="actions">
-            <button type="submit" className="primary" disabled={password.length === 0}>Sign in</button>
-            <a href="#/">Candidate check-in</a>
+          {error ? <p className={UI.errorBox}>{error}</p> : null}
+          <div className="flex flex-wrap items-center gap-3 pt-1">
+            <button type="submit" className={UI.btnPrimary} disabled={password.length === 0}>
+              Sign in
+            </button>
+            <a href="#/" className="text-sm font-medium text-slate-600 underline hover:text-slate-900">
+              Candidate check-in
+            </a>
           </div>
         </form>
       </section>
