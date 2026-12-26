@@ -24,7 +24,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from threading import Condition, Lock, Thread
 
-from fastapi import FastAPI, Header, HTTPException, Request
+from fastapi import FastAPI, Header, HTTPException, Query, Request
 from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, Response, StreamingResponse
@@ -1356,6 +1356,26 @@ class InviteIn(BaseModel):
     expiresHours: int = Field(default=72, ge=1, le=720)
 
 
+class BulkInviteItemIn(BaseModel):
+    candidateName: str | None = None
+    profileId: str | None = None
+    skill: str | None = None
+    questionCount: int | None = Field(default=None, ge=1, le=200)
+    maxUses: int | None = Field(default=None, ge=1, le=100)
+    expiresHours: int | None = Field(default=None, ge=1, le=720)
+
+
+class BulkInvitesIn(BaseModel):
+    count: int | None = Field(default=None, ge=1, le=500)
+    prefix: str | None = Field(default=None, max_length=60)
+    profileId: str = "hiring"
+    skill: str | None = None
+    questionCount: int | None = Field(default=None, ge=1, le=200)
+    maxUses: int = Field(default=1, ge=1, le=100)
+    expiresHours: int = Field(default=72, ge=1, le=720)
+    items: list[BulkInviteItemIn] = Field(default_factory=list, max_length=500)
+
+
 class SettingsIn(BaseModel):
     questionsPerSitting: int = Field(default=0, ge=0, le=200)
 
@@ -2205,10 +2225,16 @@ def verify_invite(body: InviteVerifyIn, request: Request) -> dict[str, object]:
 
 
 @app.get("/api/admin/invites")
-def list_invites(authorization: str | None = Header(default=None)) -> list[dict[str, object]]:
+def list_invites(
+    limit: int = Query(default=500, ge=1, le=2000),
+    authorization: str | None = Header(default=None),
+) -> list[dict[str, object]]:
     require_staff(authorization)
     with open_db() as conn:
-        rows = conn.execute("SELECT * FROM invites ORDER BY created_at DESC").fetchall()
+        rows = conn.execute(
+            "SELECT * FROM invites ORDER BY created_at DESC LIMIT ?",
+            (limit,),
+        ).fetchall()
     out: list[dict[str, object]] = []
     for row in rows:
         inv_token, inv_url = _sign_invite_row(row["code"], row["expires_at"])
@@ -2276,6 +2302,101 @@ def create_invite(body: InviteIn, authorization: str | None = Header(default=Non
         "revoked": False,
         "expiresAt": expires_at,
     }
+
+
+@app.post("/api/admin/invites/bulk")
+def create_invites_bulk(body: BulkInvitesIn, authorization: str | None = Header(default=None)) -> dict[str, object]:
+    role = require_staff(authorization)
+    if body.profileId not in PROFILES:
+        raise HTTPException(status_code=400, detail="Unknown security profile")
+
+    raw_items: list[BulkInviteItemIn] = list(body.items)
+    if not raw_items:
+        if not body.count:
+            raise HTTPException(status_code=400, detail="Provide CSV rows or a count between 1 and 500.")
+        prefix = (body.prefix or "").strip()
+        raw_items = [
+            BulkInviteItemIn(candidateName=f"{prefix} #{idx}" if prefix else None)
+            for idx in range(1, body.count + 1)
+        ]
+
+    if len(raw_items) > 500:
+        raise HTTPException(status_code=400, detail="At most 500 invites can be generated per batch.")
+
+    base_skill = normalize_skill_filter(body.skill)
+    base_time = now_utc()
+    created_iso = base_time.isoformat()
+    seen_codes: set[str] = set()
+    db_rows: list[tuple[object, ...]] = []
+    created: list[dict[str, object]] = []
+
+    for item in raw_items:
+        profile_id = (item.profileId or body.profileId).strip()
+        if profile_id not in PROFILES:
+            raise HTTPException(status_code=400, detail=f"Unknown security profile: {profile_id}")
+        skill_val = normalize_skill_filter(item.skill) if item.skill is not None else base_skill
+        q_count = item.questionCount if item.questionCount is not None else body.questionCount
+        max_uses = item.maxUses if item.maxUses is not None else body.maxUses
+        exp_hours = item.expiresHours if item.expiresHours is not None else body.expiresHours
+        candidate_name = item.candidateName.strip() if item.candidateName and item.candidateName.strip() else None
+
+        code = f"PA-{secrets.token_hex(2).upper()}-{secrets.token_hex(2).upper()}-{secrets.token_hex(2).upper()}"
+        while code in seen_codes:
+            code = f"PA-{secrets.token_hex(2).upper()}-{secrets.token_hex(2).upper()}-{secrets.token_hex(2).upper()}"
+        seen_codes.add(code)
+
+        expires_at = (base_time + timedelta(hours=exp_hours)).isoformat()
+        inv_token, inv_url = _sign_invite_row(code, expires_at)
+
+        db_rows.append(
+            (
+                code,
+                candidate_name,
+                profile_id,
+                skill_val,
+                q_count,
+                None,
+                max_uses,
+                created_iso,
+                expires_at,
+            )
+        )
+        created.append(
+            {
+                "code": code,
+                "inviteToken": inv_token,
+                "inviteUrl": inv_url,
+                "candidateName": candidate_name,
+                "profileId": profile_id,
+                "skill": skill_val,
+                "questionCount": q_count,
+                "hasRefShot": False,
+                "maxUses": max_uses,
+                "usedCount": 0,
+                "revoked": False,
+                "createdAt": created_iso,
+                "expiresAt": expires_at,
+            }
+        )
+
+    with open_db() as conn:
+        conn.executemany(
+            """
+            INSERT INTO invites (code, candidate_name, profile_id, skill, question_count, ref_shot, max_uses, used_count, revoked, created_at, expires_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?)
+            """,
+            db_rows,
+        )
+        record_audit(
+            conn,
+            role,
+            "invites_bulk_created",
+            f"{len(created)} invites",
+            f"Default profile {body.profileId}, skill {base_skill or 'All'}, count {body.questionCount or 'auto'}.",
+        )
+        conn.commit()
+
+    return {"created": len(created), "invites": created}
 
 
 @app.post("/api/admin/invites/{code}/revoke")

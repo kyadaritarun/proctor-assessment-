@@ -4,6 +4,7 @@ import {
   adminSummary,
   bulkUploadQuestions,
   createInvite,
+  createInvitesBulk,
   deleteQuestion,
   downloadCsv,
   getAdminSettings,
@@ -26,6 +27,7 @@ import {
   type StaffQuestion,
 } from "./api";
 import { BULK_CSV_TEMPLATE, COMMON_SKILLS, parseBulkQuestions } from "./bulkQuestions";
+import { BULK_INVITE_CSV_TEMPLATE, invitesToCsv, parseBulkInviteInput } from "./bulkInvites";
 import { DashboardLayout, type DashboardKpi, type DashboardNavItem } from "./DashboardLayout";
 import { IdCheckQueue } from "./IdCheckQueue";
 import { PROFILES } from "./profiles";
@@ -91,6 +93,18 @@ function secureInviteLink(inv: InviteRecord): string {
   if (inv.inviteUrl) return inv.inviteUrl;
   const tok = inv.inviteToken || inv.code;
   return `${window.location.origin}${window.location.pathname}?invite=${encodeURIComponent(tok)}`;
+}
+
+function saveCsvFile(filename: string, csvText: string): void {
+  const blob = new Blob([csvText], { type: "text/csv;charset=utf-8;" });
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = filename;
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
 async function resizePhotoFile(file: File): Promise<string> {
@@ -221,6 +235,13 @@ export function AdminPanel() {
   const [inviteHours, setInviteHours] = useState(48);
   const [inviteRefShot, setInviteRefShot] = useState("");
   const [createdInvite, setCreatedInvite] = useState<InviteRecord | null>(null);
+  const [inviteMode, setInviteMode] = useState<"single" | "bulk">("single");
+  const [bulkInviteSource, setBulkInviteSource] = useState<"count" | "csv">("count");
+  const [bulkInviteCount, setBulkInviteCount] = useState(100);
+  const [bulkInvitePrefix, setBulkInvitePrefix] = useState("");
+  const [bulkInviteRaw, setBulkInviteRaw] = useState("");
+  const [bulkInviteCreated, setBulkInviteCreated] = useState<InviteRecord[]>([]);
+  const [bulkInviteCopied, setBulkInviteCopied] = useState(false);
   const [inviteError, setInviteError] = useState("");
   const [inviteBusy, setInviteBusy] = useState(false);
   const [questionsPerSitting, setQuestionsPerSitting] = useState(30);
@@ -1286,194 +1307,528 @@ export function AdminPanel() {
       ) : null}
 
       {tab === "invites" ? (
-        <div className="grid grid-cols-1 items-start gap-5 xl:grid-cols-[440px_minmax(0,1fr)]">
-          <section className={UI.card}>
-            <header className={UI.cardHead}>
-              <div>
-                <h2 className={UI.cardTitle}>Create invite link</h2>
-                <p className={UI.cardSub}>Lock a sitting to a profile, skill, and optional ID photo.</p>
-              </div>
-            </header>
-            <form
-              className="grid min-w-0 gap-4 p-5"
-              onSubmit={(event) => {
-                event.preventDefault();
-                setInviteError("");
-                setInviteBusy(true);
-                void createInvite({
-                  candidateName: inviteCandidate.trim() || undefined,
-                  profileId: inviteProfile,
-                  skill: inviteSkill || undefined,
-                  questionCount: inviteQuestionCount.trim() ? Math.max(1, Number(inviteQuestionCount) || 1) : undefined,
-                  refShot: inviteRefShot || undefined,
-                  maxUses: Math.max(1, Number(inviteMaxUses) || 1),
-                  expiresHours: Math.max(1, Number(inviteHours) || 48),
-                })
-                  .then((created) => {
-                    setCreatedInvite(created);
-                    setInviteCandidate("");
-                    setInviteQuestionCount("");
-                    setInviteRefShot("");
-                    return listInvites().then(setInvites);
-                  })
-                  .catch((err) => setInviteError(err instanceof Error ? err.message : "Could not create invite."))
-                  .finally(() => setInviteBusy(false));
-              }}
-            >
-              <div className="grid grid-cols-1 items-end gap-3.5 sm:grid-cols-2">
-                <label className={UI.field}>
-                  <span className={UI.label}>Candidate name (optional)</span>
-                  <input
-                    type="text"
-                    className={UI.input}
-                    placeholder="Any candidate"
-                    value={inviteCandidate}
-                    onChange={(event) => setInviteCandidate(event.target.value)}
-                  />
-                </label>
-                <label className={UI.field}>
-                  <span className={UI.label}>Exam profile</span>
-                  <select className={UI.select} value={inviteProfile} onChange={(event) => setInviteProfile(event.target.value)}>
-                    {PROFILES.map((item) => (
-                      <option key={item.id} value={item.id}>{item.label}</option>
-                    ))}
-                  </select>
-                </label>
-              </div>
+        (() => {
+          const parsedBulkInvites = parseBulkInviteInput(bulkInviteRaw);
+          const inviteBaseUrl = `${window.location.origin}${window.location.pathname}`;
+          const targetBatchCount =
+            bulkInviteSource === "csv"
+              ? parsedBulkInvites.items.length
+              : Math.min(500, Math.max(1, Number(bulkInviteCount) || 1));
 
-              <div className="grid grid-cols-1 items-end gap-3.5 sm:grid-cols-2">
-                <label className={UI.field}>
-                  <span className={UI.label}>Skill focus (optional)</span>
-                  <input
-                    type="text"
-                    list="invite-skill-options"
-                    className={UI.input}
-                    placeholder={`All skills (${questions.length}) or e.g. SQL`}
-                    value={inviteSkill}
-                    onChange={(event) => setInviteSkill(event.target.value)}
-                  />
-                  <datalist id="invite-skill-options">
-                    {allSkills.map((skill) => (
-                      <option key={skill} value={skill}>
-                        {skill} ({skillCounts.get(skill) ?? 0})
-                      </option>
-                    ))}
-                  </datalist>
-                </label>
-                <label className={UI.field}>
-                  <span className={UI.label}>Questions for student</span>
-                  <input
-                    type="number"
-                    min={1}
-                    max={200}
-                    className={UI.input}
-                    placeholder={questionsPerSitting > 0 ? `Default (${questionsPerSitting})` : "All unused"}
-                    value={inviteQuestionCount}
-                    onChange={(event) => setInviteQuestionCount(event.target.value)}
-                  />
-                </label>
-              </div>
+          const exportInvitesCsv = (list: InviteRecord[], filenamePrefix: string) => {
+            const stamp = new Date().toISOString().slice(0, 10);
+            saveCsvFile(`${filenamePrefix}-${stamp}.csv`, invitesToCsv(list, inviteBaseUrl));
+          };
 
-              <div className="grid grid-cols-1 items-end gap-3.5 sm:grid-cols-2">
-                <label className={UI.field}>
-                  <span className={UI.label}>Max uses</span>
-                  <input
-                    type="number"
-                    min={1}
-                    max={500}
-                    className={UI.input}
-                    value={inviteMaxUses}
-                    onChange={(event) => setInviteMaxUses(Number(event.target.value))}
-                  />
-                </label>
-                <label className={UI.field}>
-                  <span className={UI.label}>Expires after (hours)</span>
-                  <input
-                    type="number"
-                    min={1}
-                    max={720}
-                    className={UI.input}
-                    value={inviteHours}
-                    onChange={(event) => setInviteHours(Number(event.target.value))}
-                  />
-                </label>
-              </div>
-
-              <label className={UI.field}>
-                <span className={UI.label}>Pre-registered ID photo (optional)</span>
-                <input
-                  type="file"
-                  accept="image/*"
-                  className={UI.file}
-                  onChange={(event) => {
-                    const file = event.target.files?.[0];
-                    if (!file) return;
-                    void resizePhotoFile(file)
-                      .then(setInviteRefShot)
-                      .catch((err) => setInviteError(err instanceof Error ? err.message : "Image load failed."));
-                  }}
-                />
-              </label>
-
-              {inviteRefShot ? (
-                <div className="flex items-center gap-3">
-                  <img
-                    src={inviteRefShot}
-                    alt="Pre-registered ID preview"
-                    className="h-18 w-18 rounded-lg border border-slate-300 bg-[#07121f] object-cover"
-                  />
-                  <button type="button" className={UI.btnSecondary} onClick={() => setInviteRefShot("")}>
-                    Remove photo
-                  </button>
-                </div>
-              ) : null}
-
-              {inviteError ? <p className={UI.errorBox}>{inviteError}</p> : null}
-
-              {createdInvite ? (
-                <div className="grid gap-2.5 rounded-lg border border-emerald-300 bg-emerald-50 p-3.5">
+          return (
+            <div className="grid grid-cols-1 items-start gap-5 xl:grid-cols-[440px_minmax(0,1fr)]">
+              <section className={UI.card}>
+                <header className={UI.cardHead}>
                   <div>
-                    <span className="text-xs font-semibold text-emerald-800">
-                      Signed assessment link ready ({createdInvite.code})
-                    </span>
-                    <div className="mt-1 break-all font-mono text-xs text-[#0e2744]">
-                      {secureInviteLink(createdInvite)}
+                    <h2 className={UI.cardTitle}>
+                      {inviteMode === "bulk" ? "Bulk signed invite generator" : "Create invite link"}
+                    </h2>
+                    <p className={UI.cardSub}>
+                      {inviteMode === "bulk"
+                        ? "Generate 1–500 unique HMAC-signed candidate links & CSV in one click."
+                        : "Lock a sitting to a profile, skill, and optional ID photo."}
+                    </p>
+                  </div>
+                  <div className="inline-flex rounded-lg border border-slate-200 bg-slate-100 p-0.5 text-xs font-semibold">
+                    <button
+                      type="button"
+                      className={`rounded-md px-2.5 py-1 transition ${
+                        inviteMode === "single" ? "bg-white text-slate-900 shadow-xs" : "text-slate-600 hover:text-slate-900"
+                      }`}
+                      onClick={() => {
+                        setInviteError("");
+                        setInviteMode("single");
+                      }}
+                    >
+                      Single
+                    </button>
+                    <button
+                      type="button"
+                      className={`rounded-md px-2.5 py-1 transition ${
+                        inviteMode === "bulk" ? "bg-white text-slate-900 shadow-xs" : "text-slate-600 hover:text-slate-900"
+                      }`}
+                      onClick={() => {
+                        setInviteError("");
+                        setInviteMode("bulk");
+                      }}
+                    >
+                      Bulk CSV (1–500)
+                    </button>
+                  </div>
+                </header>
+
+                {inviteMode === "single" ? (
+                  <form
+                    className="grid min-w-0 gap-4 p-5"
+                    onSubmit={(event) => {
+                      event.preventDefault();
+                      setInviteError("");
+                      setInviteBusy(true);
+                      void createInvite({
+                        candidateName: inviteCandidate.trim() || undefined,
+                        profileId: inviteProfile,
+                        skill: inviteSkill || undefined,
+                        questionCount: inviteQuestionCount.trim() ? Math.max(1, Number(inviteQuestionCount) || 1) : undefined,
+                        refShot: inviteRefShot || undefined,
+                        maxUses: Math.min(100, Math.max(1, Number(inviteMaxUses) || 1)),
+                        expiresHours: Math.min(720, Math.max(1, Number(inviteHours) || 48)),
+                      })
+                        .then((created) => {
+                          setCreatedInvite(created);
+                          setInviteCandidate("");
+                          setInviteQuestionCount("");
+                          setInviteRefShot("");
+                          return listInvites().then(setInvites);
+                        })
+                        .catch((err) => setInviteError(err instanceof Error ? err.message : "Could not create invite."))
+                        .finally(() => setInviteBusy(false));
+                    }}
+                  >
+                    <div className="grid grid-cols-1 items-end gap-3.5 sm:grid-cols-2">
+                      <label className={UI.field}>
+                        <span className={UI.label}>Candidate name (optional)</span>
+                        <input
+                          type="text"
+                          className={UI.input}
+                          placeholder="Any candidate"
+                          value={inviteCandidate}
+                          onChange={(event) => setInviteCandidate(event.target.value)}
+                        />
+                      </label>
+                      <label className={UI.field}>
+                        <span className={UI.label}>Exam profile</span>
+                        <select className={UI.select} value={inviteProfile} onChange={(event) => setInviteProfile(event.target.value)}>
+                          {PROFILES.map((item) => (
+                            <option key={item.id} value={item.id}>{item.label}</option>
+                          ))}
+                        </select>
+                      </label>
                     </div>
+
+                    <div className="grid grid-cols-1 items-end gap-3.5 sm:grid-cols-2">
+                      <label className={UI.field}>
+                        <span className={UI.label}>Skill focus (optional)</span>
+                        <input
+                          type="text"
+                          list="invite-skill-options"
+                          className={UI.input}
+                          placeholder={`All skills (${questions.length}) or e.g. SQL`}
+                          value={inviteSkill}
+                          onChange={(event) => setInviteSkill(event.target.value)}
+                        />
+                        <datalist id="invite-skill-options">
+                          {allSkills.map((skill) => (
+                            <option key={skill} value={skill}>
+                              {skill} ({skillCounts.get(skill) ?? 0})
+                            </option>
+                          ))}
+                        </datalist>
+                      </label>
+                      <label className={UI.field}>
+                        <span className={UI.label}>Questions for student</span>
+                        <input
+                          type="number"
+                          min={1}
+                          max={200}
+                          className={UI.input}
+                          placeholder={questionsPerSitting > 0 ? `Default (${questionsPerSitting})` : "All unused"}
+                          value={inviteQuestionCount}
+                          onChange={(event) => setInviteQuestionCount(event.target.value)}
+                        />
+                      </label>
+                    </div>
+
+                    <div className="grid grid-cols-1 items-end gap-3.5 sm:grid-cols-2">
+                      <label className={UI.field}>
+                        <span className={UI.label}>Max uses</span>
+                        <input
+                          type="number"
+                          min={1}
+                          max={100}
+                          className={UI.input}
+                          value={inviteMaxUses}
+                          onChange={(event) => setInviteMaxUses(Number(event.target.value))}
+                        />
+                      </label>
+                      <label className={UI.field}>
+                        <span className={UI.label}>Expires after (hours)</span>
+                        <input
+                          type="number"
+                          min={1}
+                          max={720}
+                          className={UI.input}
+                          value={inviteHours}
+                          onChange={(event) => setInviteHours(Number(event.target.value))}
+                        />
+                      </label>
+                    </div>
+
+                    <label className={UI.field}>
+                      <span className={UI.label}>Pre-registered ID photo (optional)</span>
+                      <input
+                        type="file"
+                        accept="image/*"
+                        className={UI.file}
+                        onChange={(event) => {
+                          const file = event.target.files?.[0];
+                          if (!file) return;
+                          void resizePhotoFile(file)
+                            .then(setInviteRefShot)
+                            .catch((err) => setInviteError(err instanceof Error ? err.message : "Image load failed."));
+                        }}
+                      />
+                    </label>
+
+                    {inviteRefShot ? (
+                      <div className="flex items-center gap-3">
+                        <img
+                          src={inviteRefShot}
+                          alt="Pre-registered ID preview"
+                          className="h-18 w-18 rounded-lg border border-slate-300 bg-[#07121f] object-cover"
+                        />
+                        <button type="button" className={UI.btnSecondary} onClick={() => setInviteRefShot("")}>
+                          Remove photo
+                        </button>
+                      </div>
+                    ) : null}
+
+                    {inviteError ? <p className={UI.errorBox}>{inviteError}</p> : null}
+
+                    {createdInvite ? (
+                      <div className="grid gap-2.5 rounded-lg border border-emerald-300 bg-emerald-50 p-3.5">
+                        <div>
+                          <span className="text-xs font-semibold text-emerald-800">
+                            Signed assessment link ready ({createdInvite.code})
+                          </span>
+                          <div className="mt-1 break-all font-mono text-xs text-[#0e2744]">
+                            {secureInviteLink(createdInvite)}
+                          </div>
+                        </div>
+                        <div className="flex flex-wrap items-center gap-2">
+                          <button
+                            type="button"
+                            className={UI.miniPrimary}
+                            onClick={() => void navigator.clipboard?.writeText(secureInviteLink(createdInvite)).catch(() => undefined)}
+                          >
+                            Copy secure link
+                          </button>
+                          <button
+                            type="button"
+                            className={UI.miniSubtle}
+                            onClick={() => void navigator.clipboard?.writeText(createdInvite.code).catch(() => undefined)}
+                          >
+                            Copy code
+                          </button>
+                        </div>
+                      </div>
+                    ) : null}
+
+                    <div className="pt-1">
+                      <button type="submit" className={UI.btnPrimary} disabled={inviteBusy}>
+                        {inviteBusy ? "Generating..." : "Generate invite"}
+                      </button>
+                    </div>
+                  </form>
+                ) : (
+                  <form
+                    className="grid min-w-0 gap-4 p-5"
+                    onSubmit={(event) => {
+                      event.preventDefault();
+                      setInviteError("");
+                      setBulkInviteCopied(false);
+
+                      if (bulkInviteSource === "csv") {
+                        if (parsedBulkInvites.errors.length > 0) {
+                          setInviteError(parsedBulkInvites.errors[0]);
+                          return;
+                        }
+                        if (parsedBulkInvites.items.length === 0) {
+                          setInviteError("Paste a CSV roster / candidate list or upload a .csv file.");
+                          return;
+                        }
+                      } else if (!Number.isInteger(bulkInviteCount) || bulkInviteCount < 1 || bulkInviteCount > 500) {
+                        setInviteError("Enter a link count between 1 and 500.");
+                        return;
+                      }
+
+                      setInviteBusy(true);
+                      void createInvitesBulk({
+                        ...(bulkInviteSource === "csv"
+                          ? { items: parsedBulkInvites.items }
+                          : {
+                              count: bulkInviteCount,
+                              prefix: bulkInvitePrefix.trim() || undefined,
+                            }),
+                        profileId: inviteProfile,
+                        skill: inviteSkill || undefined,
+                        questionCount: inviteQuestionCount.trim() ? Math.max(1, Number(inviteQuestionCount) || 1) : undefined,
+                        maxUses: Math.min(100, Math.max(1, Number(inviteMaxUses) || 1)),
+                        expiresHours: Math.min(720, Math.max(1, Number(inviteHours) || 48)),
+                      })
+                        .then((res) => {
+                          setBulkInviteCreated(res.invites);
+                          exportInvitesCsv(res.invites, `proctor-invites-${res.created}`);
+                          if (bulkInviteSource === "csv") setBulkInviteRaw("");
+                          return listInvites().then(setInvites);
+                        })
+                        .catch((err) => setInviteError(err instanceof Error ? err.message : "Bulk invite generation failed."))
+                        .finally(() => setInviteBusy(false));
+                    }}
+                  >
+                    <div className="grid grid-cols-2 gap-1.5 rounded-lg border border-slate-200 bg-slate-50 p-1 text-xs font-semibold">
+                      <button
+                        type="button"
+                        className={`rounded-md py-1.5 transition ${
+                          bulkInviteSource === "count" ? "bg-[#0e2744] text-white" : "text-slate-600 hover:text-slate-900"
+                        }`}
+                        onClick={() => {
+                          setInviteError("");
+                          setBulkInviteSource("count");
+                        }}
+                      >
+                        Quick batch (N links)
+                      </button>
+                      <button
+                        type="button"
+                        className={`rounded-md py-1.5 transition ${
+                          bulkInviteSource === "csv" ? "bg-[#0e2744] text-white" : "text-slate-600 hover:text-slate-900"
+                        }`}
+                        onClick={() => {
+                          setInviteError("");
+                          setBulkInviteSource("csv");
+                        }}
+                      >
+                        CSV / Candidate list
+                      </button>
+                    </div>
+
+                    {bulkInviteSource === "count" ? (
+                      <div className="grid gap-3">
+                        <div className="grid grid-cols-1 items-end gap-3.5 sm:grid-cols-2">
+                          <label className={UI.field}>
+                            <span className={UI.label}>How many links (1–500)</span>
+                            <input
+                              type="number"
+                              min={1}
+                              max={500}
+                              className={UI.input}
+                              value={bulkInviteCount}
+                              onChange={(event) => setBulkInviteCount(Number(event.target.value))}
+                            />
+                          </label>
+                          <label className={UI.field}>
+                            <span className={UI.label}>Label prefix (optional)</span>
+                            <input
+                              type="text"
+                              maxLength={60}
+                              className={UI.input}
+                              placeholder="e.g. CampusDrive"
+                              value={bulkInvitePrefix}
+                              onChange={(event) => setBulkInvitePrefix(event.target.value)}
+                            />
+                          </label>
+                        </div>
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="text-[11px] font-medium text-slate-500">Presets:</span>
+                          {[25, 50, 100, 250, 500].map((preset) => (
+                            <button
+                              key={preset}
+                              type="button"
+                              className={`rounded-md border px-2 py-0.5 text-xs font-semibold transition ${
+                                bulkInviteCount === preset
+                                  ? "border-[#0e2744] bg-[#0e2744] text-white"
+                                  : "border-slate-200 bg-white text-slate-700 hover:bg-slate-50"
+                              }`}
+                              onClick={() => setBulkInviteCount(preset)}
+                            >
+                              {preset}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                    ) : (
+                      <div className="grid gap-3">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50">
+                            <span>Upload .csv / .txt</span>
+                            <input
+                              type="file"
+                              accept=".csv,.txt,.tsv,text/csv,text/plain"
+                              className="sr-only"
+                              onChange={(event) => {
+                                const file = event.target.files?.[0];
+                                if (!file) return;
+                                void file.text().then(setBulkInviteRaw).catch(() => setInviteError("Could not read CSV file."));
+                                event.target.value = "";
+                              }}
+                            />
+                          </label>
+                          <button
+                            type="button"
+                            className={UI.miniSubtle}
+                            onClick={() => saveCsvFile("proctor-invite-roster-template.csv", BULK_INVITE_CSV_TEMPLATE)}
+                          >
+                            Download CSV template
+                          </button>
+                        </div>
+                        <label className={UI.field}>
+                          <span className={UI.label}>
+                            Paste CSV or candidate names (1 per line, max 500)
+                          </span>
+                          <textarea
+                            rows={5}
+                            className={UI.textarea}
+                            placeholder={"candidate_name,skill,question_count\nAsha Rao,Python,30\nVikram Sen,SQL,30"}
+                            value={bulkInviteRaw}
+                            onChange={(event) => setBulkInviteRaw(event.target.value)}
+                          />
+                        </label>
+                        {bulkInviteRaw.trim() ? (
+                          <p className={`text-xs font-medium ${parsedBulkInvites.errors.length > 0 ? "text-rose-700" : "text-emerald-700"}`}>
+                            {parsedBulkInvites.errors.length > 0
+                              ? parsedBulkInvites.errors[0]
+                              : `${parsedBulkInvites.items.length} invite row${parsedBulkInvites.items.length === 1 ? "" : "s"} parsed cleanly (${parsedBulkInvites.format}).`}
+                          </p>
+                        ) : null}
+                      </div>
+                    )}
+
+                    <div className="grid grid-cols-1 items-end gap-3.5 sm:grid-cols-2">
+                      <label className={UI.field}>
+                        <span className={UI.label}>Default profile</span>
+                        <select className={UI.select} value={inviteProfile} onChange={(event) => setInviteProfile(event.target.value)}>
+                          {PROFILES.map((item) => (
+                            <option key={item.id} value={item.id}>{item.label}</option>
+                          ))}
+                        </select>
+                      </label>
+                      <label className={UI.field}>
+                        <span className={UI.label}>Default skill (optional)</span>
+                        <input
+                          type="text"
+                          list="invite-skill-options"
+                          className={UI.input}
+                          placeholder={`All skills (${questions.length}) or e.g. SQL`}
+                          value={inviteSkill}
+                          onChange={(event) => setInviteSkill(event.target.value)}
+                        />
+                        <datalist id="invite-skill-options">
+                          {allSkills.map((skill) => (
+                            <option key={skill} value={skill}>
+                              {skill} ({skillCounts.get(skill) ?? 0})
+                            </option>
+                          ))}
+                        </datalist>
+                      </label>
+                    </div>
+
+                    <div className="grid grid-cols-1 items-end gap-3.5 sm:grid-cols-3">
+                      <label className={UI.field}>
+                        <span className={UI.label}>Questions</span>
+                        <input
+                          type="number"
+                          min={1}
+                          max={200}
+                          className={UI.input}
+                          placeholder={questionsPerSitting > 0 ? `${questionsPerSitting}` : "All"}
+                          value={inviteQuestionCount}
+                          onChange={(event) => setInviteQuestionCount(event.target.value)}
+                        />
+                      </label>
+                      <label className={UI.field}>
+                        <span className={UI.label}>Max uses</span>
+                        <input
+                          type="number"
+                          min={1}
+                          max={100}
+                          className={UI.input}
+                          value={inviteMaxUses}
+                          onChange={(event) => setInviteMaxUses(Number(event.target.value))}
+                        />
+                      </label>
+                      <label className={UI.field}>
+                        <span className={UI.label}>Expires (hrs)</span>
+                        <input
+                          type="number"
+                          min={1}
+                          max={720}
+                          className={UI.input}
+                          value={inviteHours}
+                          onChange={(event) => setInviteHours(Number(event.target.value))}
+                        />
+                      </label>
+                    </div>
+
+                    {inviteError ? <p className={UI.errorBox}>{inviteError}</p> : null}
+
+                    {bulkInviteCreated.length > 0 ? (
+                      <div className="grid gap-2.5 rounded-lg border border-emerald-300 bg-emerald-50 p-3.5">
+                        <span className="text-xs font-semibold text-emerald-800">
+                          Generated {bulkInviteCreated.length} signed links &amp; downloaded CSV
+                        </span>
+                        <div className="flex flex-wrap items-center gap-2">
+                          <button
+                            type="button"
+                            className={UI.miniPrimary}
+                            onClick={() => exportInvitesCsv(bulkInviteCreated, `proctor-invites-${bulkInviteCreated.length}`)}
+                          >
+                            Download CSV again
+                          </button>
+                          <button
+                            type="button"
+                            className={UI.miniSubtle}
+                            onClick={() => {
+                              const lines = bulkInviteCreated
+                                .map((inv) => `${inv.candidateName ? `${inv.candidateName}: ` : ""}${secureInviteLink(inv)}`)
+                                .join("\n");
+                              void navigator.clipboard?.writeText(lines).then(() => {
+                                setBulkInviteCopied(true);
+                                window.setTimeout(() => setBulkInviteCopied(false), 2000);
+                              }).catch(() => undefined);
+                            }}
+                          >
+                            {bulkInviteCopied ? "Copied all links ✓" : "Copy all links"}
+                          </button>
+                        </div>
+                      </div>
+                    ) : null}
+
+                    <div className="pt-1">
+                      <button
+                        type="submit"
+                        className={UI.btnPrimary}
+                        disabled={inviteBusy || (bulkInviteSource === "csv" && (parsedBulkInvites.items.length === 0 || parsedBulkInvites.errors.length > 0))}
+                      >
+                        {inviteBusy
+                          ? "Generating batch..."
+                          : `Generate ${targetBatchCount} signed link${targetBatchCount === 1 ? "" : "s"} & CSV`}
+                      </button>
+                    </div>
+                  </form>
+                )}
+              </section>
+
+              <section className={UI.card}>
+                <header className={UI.cardHead}>
+                  <div>
+                    <h2 className={UI.cardTitle}>Issued invites</h2>
+                    <p className={UI.cardSub}>{invites.length} active or historical invite codes</p>
                   </div>
-                  <div className="flex flex-wrap items-center gap-2">
+                  {invites.length > 0 ? (
                     <button
                       type="button"
-                      className={UI.miniPrimary}
-                      onClick={() => void navigator.clipboard?.writeText(secureInviteLink(createdInvite)).catch(() => undefined)}
+                      className={UI.btnSecondary}
+                      onClick={() => exportInvitesCsv(invites, "proctor-all-invites")}
                     >
-                      Copy secure link
+                      Export Links CSV
                     </button>
-                    <button
-                      type="button"
-                      className={UI.miniSubtle}
-                      onClick={() => void navigator.clipboard?.writeText(createdInvite.code).catch(() => undefined)}
-                    >
-                      Copy code
-                    </button>
-                  </div>
-                </div>
-              ) : null}
-
-              <div className="pt-1">
-                <button type="submit" className={UI.btnPrimary} disabled={inviteBusy}>
-                  {inviteBusy ? "Generating..." : "Generate invite"}
-                </button>
-              </div>
-            </form>
-          </section>
-
-          <section className={UI.card}>
-            <header className={UI.cardHead}>
-              <div>
-                <h2 className={UI.cardTitle}>Issued invites</h2>
-                <p className={UI.cardSub}>{invites.length} active or historical invite codes</p>
-              </div>
-            </header>
+                  ) : null}
+                </header>
             <div className="overflow-x-auto">
               <table className="w-full border-collapse">
                 <thead>
@@ -1553,6 +1908,8 @@ export function AdminPanel() {
             </div>
           </section>
         </div>
+          );
+        })()
       ) : null}
 
       {tab === "ai-generate" ? (

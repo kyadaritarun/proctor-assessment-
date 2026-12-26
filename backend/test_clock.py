@@ -2503,6 +2503,84 @@ class SecurityHardeningTests(unittest.TestCase):
         finally:
             backend_app.id_proof._ocr_once = old_ocr_once
 
+    def test_bulk_invite_generation_up_to_500_links(self) -> None:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            old_db = backend_app.DB_PATH
+            old_force = backend_app.FORCE_SQLITE
+            backend_app.DB_PATH = Path(tmp) / "bulk-invites.sqlite"
+            backend_app.FORCE_SQLITE = True
+            try:
+                backend_app.init_db()
+                with TestClient(backend_app.app) as client:
+                    login = client.post("/api/auth/login", json={"password": backend_app.ADMIN_PASSWORD, "portal": "admin"})
+                    self.assertEqual(login.status_code, 200)
+                    hdr = {"Authorization": f"Bearer {login.json()['token']}"}
+
+                    # 1. Roster-style items with per-row overrides
+                    roster_res = client.post(
+                        "/api/admin/invites/bulk",
+                        headers=hdr,
+                        json={
+                            "profileId": "hiring",
+                            "skill": "Python",
+                            "questionCount": 30,
+                            "maxUses": 1,
+                            "expiresHours": 48,
+                            "items": [
+                                {"candidateName": "Asha Rao"},
+                                {"candidateName": "Vikram Sen", "skill": "SQL", "questionCount": 25},
+                            ],
+                        },
+                    )
+                    self.assertEqual(roster_res.status_code, 200)
+                    roster = roster_res.json()
+                    self.assertEqual(roster["created"], 2)
+                    self.assertEqual(len(roster["invites"]), 2)
+                    first, second = roster["invites"]
+                    self.assertEqual(first["candidateName"], "Asha Rao")
+                    self.assertEqual(first["skill"], "Python")
+                    self.assertEqual(first["questionCount"], 30)
+                    self.assertIn("INV1.", first["inviteToken"])
+                    self.assertIn("?invite=", first["inviteUrl"])
+                    self.assertEqual(second["skill"], "SQL")
+                    self.assertEqual(second["questionCount"], 25)
+
+                    # Verify signed token is accepted cleanly by /api/invites/verify
+                    verified = client.post("/api/invites/verify", json={"code": first["inviteToken"]})
+                    self.assertEqual(verified.status_code, 200)
+                    self.assertEqual(verified.json()["code"], first["code"])
+                    self.assertEqual(verified.json()["candidateName"], "Asha Rao")
+
+                    # 2. High-volume count batch (250 signed links in 1 atomic DB transaction)
+                    batch_res = client.post(
+                        "/api/admin/invites/bulk",
+                        headers=hdr,
+                        json={
+                            "count": 250,
+                            "prefix": "CampusDrive",
+                            "profileId": "hiring",
+                            "skill": "Java",
+                            "questionCount": 30,
+                            "expiresHours": 72,
+                        },
+                    )
+                    self.assertEqual(batch_res.status_code, 200)
+                    batch = batch_res.json()
+                    self.assertEqual(batch["created"], 250)
+                    codes = {item["code"] for item in batch["invites"]}
+                    self.assertEqual(len(codes), 250)
+                    self.assertEqual(batch["invites"][0]["candidateName"], "CampusDrive #1")
+                    self.assertEqual(batch["invites"][249]["candidateName"], "CampusDrive #250")
+
+                    # 3. Validation guards
+                    bad = client.post("/api/admin/invites/bulk", headers=hdr, json={"profileId": "hiring"})
+                    self.assertEqual(bad.status_code, 400)
+                    too_many = client.post("/api/admin/invites/bulk", headers=hdr, json={"count": 501, "profileId": "hiring"})
+                    self.assertEqual(too_many.status_code, 422)
+            finally:
+                backend_app.DB_PATH = old_db
+                backend_app.FORCE_SQLITE = old_force
+
 
 if __name__ == "__main__":
     unittest.main()

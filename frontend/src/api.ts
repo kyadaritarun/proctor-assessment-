@@ -156,6 +156,20 @@ export interface InviteVerifyOut {
   refShot: string | null;
 }
 
+export interface BulkInviteItemInput {
+  candidateName?: string;
+  profileId?: string;
+  skill?: string;
+  questionCount?: number;
+  maxUses?: number;
+  expiresHours?: number;
+}
+
+export interface BulkInvitesResponse {
+  created: number;
+  invites: InviteRecord[];
+}
+
 export interface InviteRecord {
   code: string;
   inviteToken?: string;
@@ -283,6 +297,19 @@ export function createInvite(body: {
   expiresHours: number;
 }): Promise<InviteRecord> {
   return request("/api/admin/invites", { method: "POST", body: JSON.stringify(body) });
+}
+
+export function createInvitesBulk(body: {
+  count?: number;
+  prefix?: string;
+  profileId: string;
+  skill?: string;
+  questionCount?: number;
+  maxUses: number;
+  expiresHours: number;
+  items?: BulkInviteItemInput[];
+}): Promise<BulkInvitesResponse> {
+  return request("/api/admin/invites/bulk", { method: "POST", body: JSON.stringify(body) });
 }
 
 export function revokeInvite(code: string): Promise<{ code: string; revoked: boolean }> {
