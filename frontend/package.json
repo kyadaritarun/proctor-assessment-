@@ -7,14 +7,17 @@
   "scripts": {
     "dev": "vite",
     "dev:domain": "vite --mode dev",
+    "dev:dev": "vite --mode dev",
     "build": "tsc --noEmit && vite build",
     "build:dev": "tsc --noEmit && vite build --mode dev",
     "test": "vitest run",
     "preview": "vite preview",
     "preview:dev": "vite preview --mode dev",
     "electron:dev": "electron .",
-    "electron:build": "npm run build && electron-builder --win",
-    "electron:build:signed": "npm run build && electron-builder --win -c.forceCodeSigning=true"
+    "electron:build": "node electron/build-exe.mjs local",
+    "electron:build:dev": "node electron/build-exe.mjs dev",
+    "electron:build:live": "node electron/build-exe.mjs dev",
+    "electron:build:signed": "node electron/build-exe.mjs dev --signed"
   },
   "build": {
     "appId": "com.proctor.assessment",

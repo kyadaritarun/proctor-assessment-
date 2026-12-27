@@ -10,3 +10,4 @@ backend/proctor.sqlite
 backend/.snapshot.key
 backend/.signing.key
 backend/recordings/
+frontend/electron/desktop-config.json

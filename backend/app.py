@@ -2144,6 +2144,7 @@ def health() -> dict[str, object]:
     ai_summary = ai_agent.provider_public_summary(ai_ov)
     return {
         "ok": True,
+        "appUrl": APP_URL,
         "snapshotDays": SNAPSHOT_DAYS,
         "requireInvite": REQUIRE_INVITE,
         "requireDesktop": REQUIRE_DESKTOP,

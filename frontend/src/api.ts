@@ -6,8 +6,21 @@ import type { ExamQuestion } from "./questions";
 
 const API_BASE = envString("VITE_API_BASE", "").replace(/\/+$/, "");
 
+export function resolveApiUrl(
+  path: string,
+  configuredBase = API_BASE,
+  isDesktop = Boolean(desktopBridge()),
+  origin = typeof window !== "undefined" ? window.location.origin : "",
+): string {
+  // Packaged Electron serves dist/ over 127.0.0.1:<port> and proxies /api with HMAC desktop headers.
+  if (isDesktop && /^https?:\/\/127\.0\.0\.1:\d+$/i.test(origin)) {
+    return path;
+  }
+  return configuredBase ? `${configuredBase}${path}` : path;
+}
+
 function apiUrl(path: string): string {
-  return API_BASE ? `${API_BASE}${path}` : path;
+  return resolveApiUrl(path);
 }
 
 export interface ServerEvent {
@@ -100,6 +113,7 @@ export interface HealthSkill {
 
 export interface HealthStatus {
   ok: boolean;
+  appUrl?: string;
   snapshotDays: number;
   requireInvite: boolean;
   requireDesktop?: boolean;

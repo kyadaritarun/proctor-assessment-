@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { createRoomSession, getRoomSession, postRoomFrame } from "./api";
+import { desktopBridge } from "./desktop";
 import { encodeQr, qrSvgPath } from "./qr";
 import { listVideoDevices, openCamera, recordClip, snapVideo } from "./sessionMedia";
 
@@ -13,8 +14,24 @@ export interface RoomReady {
 
 interface RoomStepProps {
   faceStream: MediaStream | null;
+  appUrl?: string;
   onBack: () => void;
   onReady: (ready: RoomReady) => void;
+}
+
+export function buildPhoneRoomLink(
+  sessionId: string,
+  token: string,
+  currentOrigin: string,
+  currentPath: string,
+  appUrl?: string,
+  isDesktop = Boolean(desktopBridge()),
+): string {
+  if (!sessionId || !token) return "";
+  const cleanPublic = (appUrl ?? "").trim().replace(/\/+$/, "");
+  const isLoopback = /^https?:\/\/(127\.0\.0\.1|localhost)(:\d+)?$/i.test(currentOrigin);
+  const base = isDesktop && isLoopback && cleanPublic ? `${cleanPublic}/` : `${currentOrigin}${currentPath}`;
+  return `${base}#/room?session=${encodeURIComponent(sessionId)}&token=${encodeURIComponent(token)}`;
 }
 
 interface RoomInit {
@@ -45,7 +62,7 @@ function acquireRoomSession(): Promise<RoomInit> {
   return inFlightRoomInit;
 }
 
-export function RoomStep({ faceStream, onBack, onReady }: RoomStepProps) {
+export function RoomStep({ faceStream, appUrl, onBack, onReady }: RoomStepProps) {
   const roomVideoRef = useRef<HTMLVideoElement | null>(null);
   const roomStreamRef = useRef<MediaStream | null>(null);
   const [sessionId, setSessionId] = useState("");
@@ -131,9 +148,13 @@ export function RoomStep({ faceStream, onBack, onReady }: RoomStepProps) {
     };
   }, []);
 
-  const phoneLink = sessionId && token
-    ? `${window.location.origin}${window.location.pathname}#/room?session=${encodeURIComponent(sessionId)}&token=${encodeURIComponent(token)}`
-    : "";
+  const phoneLink = buildPhoneRoomLink(
+    sessionId,
+    token,
+    window.location.origin,
+    window.location.pathname,
+    appUrl,
+  );
   const qrData = useMemo(() => {
     if (!phoneLink) return null;
     try {

@@ -23,7 +23,7 @@ import {
   type HealthSkill,
   type InviteVerifyOut,
 } from "./api";
-import { envNumber, envProfile } from "./config";
+import { envNumber, envProfile, envString } from "./config";
 import {
   bindExamPageGuards,
   blockedShortcutLabel,
@@ -154,6 +154,7 @@ function CandidateRoom() {
   const [inviteError, setInviteError] = useState("");
   const [requireInvite, setRequireInvite] = useState(false);
   const [requireDesktop, setRequireDesktop] = useState(false);
+  const [publicAppUrl, setPublicAppUrl] = useState(() => envString("VITE_APP_URL", ""));
   const [browserDisplays, setBrowserDisplays] = useState(1);
   const [screenShareNonce, setScreenShareNonce] = useState(0);
   const [requireIdCheck, setRequireIdCheck] = useState(true);
@@ -289,6 +290,7 @@ function CandidateRoom() {
         setSnapshotDays(health.snapshotDays);
         setRequireInvite(Boolean(health.requireInvite));
         setRequireDesktop(health.requireDesktop === true);
+        if (health.appUrl) setPublicAppUrl(health.appUrl);
         setRequireIdCheck(health.requireIdCheck !== false);
         setQuestionCount(health.questionCount ?? 0);
         setTotalQuestionCount(health.totalQuestionCount ?? health.questionCount ?? 0);
@@ -1932,6 +1934,7 @@ function CandidateRoom() {
               {startError ? <p className="error">{startError}</p> : null}
               <RoomStep
                 faceStream={stream}
+                appUrl={publicAppUrl}
                 onBack={() => setPhase("verify")}
                 onReady={(ready) => {
                   setRoomReady(ready);

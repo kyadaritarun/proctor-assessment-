@@ -1,14 +1,18 @@
-# Start the backend server (port 8000)
-
+# Start the backend cleanly (.env = local test, .env.dev = live/prod):
 cd backend
-uvicorn app:app --host 127.0.0.1 --port 8000
+python run.py           # local (.env -> 127.0.0.1:8000)
+python run.py dev       # live/prod (.env.dev)
 
-# Start the frontend dev server (port 5173)
-npm run dev
-
-# make .exe
+# Start the frontend website dev server:
 cd frontend
-npx electron-builder --win
+npm run dev             # local (.env)
+npm run dev:dev         # live/prod (.env.dev)
+
+# Build Windows .exe without renaming .env files:
+cd frontend
+npm run electron:build       # local unsigned .exe (.env)
+npm run electron:build:dev   # live/prod .exe (.env.dev — auto-signs if CSC_LINK is set in .env.dev)
+npm run electron:build:signed # live/prod signed .exe (.env.dev with forced code signing)
 
 # run this on ups 
 uvicorn app:app --host 127.0.0.1 --port 8009 --workers 4

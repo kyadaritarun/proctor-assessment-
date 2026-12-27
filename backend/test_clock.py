@@ -2550,6 +2550,27 @@ class SecurityHardeningTests(unittest.TestCase):
             ["INCOME TAX DEPARTMENT", "ABCDE1234F"],
         )
 
+    def test_backend_run_launcher_selects_profile_without_renaming(self) -> None:
+        import run as backend_run
+
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            tmp_dir = Path(tmp)
+            (tmp_dir / ".env").write_text("PROCTOR_PORT=8000\n", encoding="utf-8")
+            (tmp_dir / ".env.dev").write_text("PROCTOR_PORT=8009\nPROCTOR_HOST=0.0.0.0\n", encoding="utf-8")
+
+            local_env = backend_run.load_mode_env("local", tmp_dir)
+            self.assertNotIn("PROCTOR_ENV", local_env)
+            self.assertEqual(local_env["PROCTOR_PORT"], "8000")
+
+            dev_env = backend_run.load_mode_env("dev", tmp_dir)
+            self.assertEqual(dev_env["PROCTOR_ENV"], "dev")
+            self.assertEqual(dev_env["PROCTOR_PORT"], "8009")
+
+            # prod falls back seamlessly to .env.dev when .env.prod does not exist
+            prod_env = backend_run.load_mode_env("prod", tmp_dir)
+            self.assertEqual(prod_env["PROCTOR_ENV"], "dev")
+            self.assertEqual(prod_env["PROCTOR_PORT"], "8009")
+
     def test_bulk_invite_generation_up_to_500_links(self) -> None:
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
             old_db = backend_app.DB_PATH

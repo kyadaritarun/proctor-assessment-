@@ -3,7 +3,7 @@ const fs = require("node:fs");
 const http = require("node:http");
 const https = require("node:https");
 const path = require("node:path");
-const { app, BrowserWindow, clipboard, ipcMain, Menu, screen, session } = require("electron");
+const { app, BrowserWindow, clipboard, desktopCapturer, ipcMain, Menu, screen, session } = require("electron");
 const { checkVirtualEnvironment, closeProhibitedApps, scanProhibitedApps } = require("./processGuard.cjs");
 
 function loadEnvFiles() {
@@ -11,6 +11,7 @@ function loadEnvFiles() {
   const names = envMode ? [`.env.${envMode}`, ".env"] : [".env"];
   const candidates = names.flatMap((name) => [
     path.join(path.dirname(process.execPath), name),
+    ...(process.resourcesPath ? [path.join(process.resourcesPath, name)] : []),
     path.resolve(__dirname, "..", name),
   ]);
   for (const envFile of candidates) {
@@ -55,9 +56,12 @@ let examLocked = false;
 let allowClose = false;
 
 function readProctorConfig() {
+  const names = ["proctor-config.json", "desktop-config.json"];
   const candidates = [
-    path.join(path.dirname(process.execPath), "proctor-config.json"),
-    path.join(__dirname, "..", "proctor-config.json"),
+    ...names.map((name) => path.join(path.dirname(process.execPath), name)),
+    ...(process.resourcesPath ? names.map((name) => path.join(process.resourcesPath, name)) : []),
+    ...names.map((name) => path.join(__dirname, name)),
+    ...names.map((name) => path.join(__dirname, "..", name)),
   ];
   for (const candidate of candidates) {
     try {
@@ -110,6 +114,8 @@ function proxyApiRequest(req, res, apiBase) {
     host: target.host,
     ...signDesktopHeaders(req.method, target.pathname),
   };
+  delete headers.origin;
+  delete headers.referer;
   const upstream = client.request(
     target,
     { method: req.method, headers },
@@ -118,6 +124,9 @@ function proxyApiRequest(req, res, apiBase) {
       upstreamRes.pipe(res);
     },
   );
+  req.on("close", () => {
+    if (!upstream.destroyed) upstream.destroy();
+  });
   upstream.on("error", () => {
     if (!res.headersSent) res.writeHead(502, { "Content-Type": "application/json" });
     res.end(JSON.stringify({ detail: "Session server offline" }));
@@ -204,6 +213,20 @@ async function createWindow() {
     const origin = details.requestingUrl ? new URL(details.requestingUrl).origin : "";
     callback(origin === allowedOrigin && (permission === "media" || permission === "fullscreen"));
   });
+  if (typeof session.defaultSession.setDisplayMediaRequestHandler === "function") {
+    session.defaultSession.setDisplayMediaRequestHandler(async (_request, callback) => {
+      try {
+        const sources = await desktopCapturer.getSources({ types: ["screen"] });
+        if (sources.length > 0) {
+          callback({ video: sources[0] });
+          return;
+        }
+      } catch {
+        // Deny cleanly if no screen source is accessible.
+      }
+      callback({});
+    });
+  }
 
   mainWindow = new BrowserWindow({
     width: 1280,
