@@ -213,41 +213,7 @@ export function DashboardLayout({
 
         {sidebarExtra}
 
-        <div className="mt-auto grid gap-3 border-t border-white/10 pt-3.5">
-          <div className="grid gap-1.5">
-            <span className="px-2.5 text-[11px] font-bold uppercase tracking-widest text-slate-400/80">
-              Portals
-            </span>
-            <div className="grid gap-1">
-              <a
-                href="#/proctor"
-                className={`block rounded-lg px-2.5 py-1.5 text-[13px] font-semibold no-underline transition ${
-                  portal === "proctor"
-                    ? "bg-white/10 text-white"
-                    : "text-slate-400 hover:bg-white/5 hover:text-slate-100"
-                }`}
-              >
-                Proctor console
-              </a>
-              <a
-                href="#/admin"
-                className={`block rounded-lg px-2.5 py-1.5 text-[13px] font-semibold no-underline transition ${
-                  portal === "admin"
-                    ? "bg-white/10 text-white"
-                    : "text-slate-400 hover:bg-white/5 hover:text-slate-100"
-                }`}
-              >
-                Admin panel
-              </a>
-              <a
-                href="#/"
-                className="block rounded-lg px-2.5 py-1.5 text-[13px] font-semibold text-slate-400 no-underline transition hover:bg-white/5 hover:text-slate-100"
-              >
-                Candidate portal
-              </a>
-            </div>
-          </div>
-
+        <div className="mt-auto border-t border-white/10 pt-3.5">
           <button
             type="button"
             onClick={onSignOut}
