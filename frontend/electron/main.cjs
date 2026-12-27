@@ -1,9 +1,8 @@
-const crypto = require("node:crypto");
 const fs = require("node:fs");
 const http = require("node:http");
-const https = require("node:https");
 const path = require("node:path");
 const { app, BrowserWindow, clipboard, desktopCapturer, ipcMain, Menu, screen, session } = require("electron");
+const { proxyApiRequest } = require("./apiProxy.cjs");
 const { checkVirtualEnvironment, closeProhibitedApps, scanProhibitedApps } = require("./processGuard.cjs");
 
 function loadEnvFiles() {
@@ -93,53 +92,14 @@ function resolveDesktopSecret() {
   return "";
 }
 
-function signDesktopHeaders(method, pathname) {
-  const clientHdr = `desktop/${app.getVersion()}`;
-  const out = { "x-proctor-client": clientHdr };
-  const secret = resolveDesktopSecret();
-  if (secret) {
-    const ts = String(Math.floor(Date.now() / 1000));
-    const msg = `${clientHdr}|${ts}|${(method || "GET").toUpperCase()}|${pathname}`;
-    out["x-proctor-client-ts"] = ts;
-    out["x-proctor-client-sig"] = crypto.createHmac("sha256", secret).update(msg).digest("hex");
-  }
-  return out;
-}
-
-function proxyApiRequest(req, res, apiBase) {
-  const target = new URL(req.url || "/", apiBase);
-  const client = target.protocol === "https:" ? https : http;
-  const headers = {
-    ...req.headers,
-    host: target.host,
-    ...signDesktopHeaders(req.method, target.pathname),
-  };
-  delete headers.origin;
-  delete headers.referer;
-  const upstream = client.request(
-    target,
-    { method: req.method, headers },
-    (upstreamRes) => {
-      res.writeHead(upstreamRes.statusCode || 502, upstreamRes.headers);
-      upstreamRes.pipe(res);
-    },
-  );
-  req.on("close", () => {
-    if (!upstream.destroyed) upstream.destroy();
-  });
-  upstream.on("error", () => {
-    if (!res.headersSent) res.writeHead(502, { "Content-Type": "application/json" });
-    res.end(JSON.stringify({ detail: "Session server offline" }));
-  });
-  req.pipe(upstream);
-}
-
 function startDistServer(distDir, apiBase) {
+  const clientVersion = app.getVersion();
+  const desktopSecret = resolveDesktopSecret();
   return new Promise((resolve, reject) => {
     const server = http.createServer((req, res) => {
       const reqPath = (req.url || "/").split("?")[0];
       if (reqPath.startsWith("/api")) {
-        proxyApiRequest(req, res, apiBase);
+        proxyApiRequest(req, res, apiBase, { clientVersion, desktopSecret });
         return;
       }
       const relative = reqPath === "/" ? "index.html" : reqPath.replace(/^\/+/, "");

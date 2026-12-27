@@ -1,11 +1,14 @@
 import { describe, expect, it } from "vitest";
 import fs from "node:fs";
+import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { resolveApiUrl } from "./api";
 import { buildPhoneRoomLink } from "./RoomStep";
 // @ts-expect-error build-exe.mjs is plain Node ESM without .d.ts
 import { buildDesktopPayload, loadFrontendModeEnv } from "../electron/build-exe.mjs";
+// @ts-expect-error apiProxy.cjs is CommonJS without .d.ts
+import apiProxy from "../electron/apiProxy.cjs";
 
 describe("Website and desktop .exe routing", () => {
   it("uses direct API_BASE on the website and relative /api proxy inside packaged Electron", () => {
@@ -60,6 +63,56 @@ describe("Website and desktop .exe routing", () => {
       expect(buildDesktopPayload(prodAlias.env).apiUrl).toBe("https://dev-api.example");
     } finally {
       fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("proxies GET and POST requests without premature close abort and attaches HMAC desktop headers", async () => {
+    const received: { method: string | undefined; origin: string | undefined; sig: string | undefined; body: string }[] = [];
+    const upstream = http.createServer((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on("data", (chunk: Buffer) => chunks.push(chunk));
+      req.on("end", () => {
+        received.push({
+          method: req.method,
+          origin: req.headers.origin,
+          sig: typeof req.headers["x-proctor-client-sig"] === "string" ? req.headers["x-proctor-client-sig"] : undefined,
+          body: Buffer.concat(chunks).toString("utf8"),
+        });
+        res.writeHead(200, { "Content-Type": "application/json" });
+        setTimeout(() => res.end(JSON.stringify({ ok: true, method: req.method })), 25);
+      });
+    });
+
+    await new Promise<void>((resolve) => upstream.listen(0, "127.0.0.1", resolve));
+    const upstreamPort = (upstream.address() as { port: number }).port;
+    const proxy = http.createServer((req, res) => {
+      apiProxy.proxyApiRequest(req, res, `http://127.0.0.1:${upstreamPort}`, {
+        clientVersion: "0.1.0",
+        desktopSecret: "test-secret",
+      });
+    });
+    await new Promise<void>((resolve) => proxy.listen(0, "127.0.0.1", resolve));
+    const proxyPort = (proxy.address() as { port: number }).port;
+
+    try {
+      const getRes = await fetch(`http://127.0.0.1:${proxyPort}/api/health`, {
+        headers: { Origin: `http://127.0.0.1:${proxyPort}` },
+      });
+      expect(getRes.status).toBe(200);
+      expect(await getRes.json()).toEqual({ ok: true, method: "GET" });
+
+      const postRes = await fetch(`http://127.0.0.1:${proxyPort}/api/invites/verify`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ code: "PA-TEST" }),
+      });
+      expect(postRes.status).toBe(200);
+      expect(received[0].origin).toBeUndefined();
+      expect(received[0].sig).toMatch(/^[a-f0-9]{64}$/);
+      expect(received[1].body).toBe('{"code":"PA-TEST"}');
+    } finally {
+      proxy.close();
+      upstream.close();
     }
   });
 });
