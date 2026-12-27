@@ -10,18 +10,28 @@ import {
   getAdminSettings,
   getAiSettings,
   listAuditLogs,
+  downloadInviteCalendar,
+  getEmailSettings,
   listInvites,
   listStaffQuestions,
   releaseAssignedQuestions,
   revokeInvite,
   saveQuestion,
+  sendInviteEmails,
   setStaffToken,
   subscribeSkillJob,
   updateAdminSettings,
   updateAiSettings,
+  updateEmailSettings,
 } from "../app/api";
 import { BULK_CSV_TEMPLATE, COMMON_SKILLS, parseBulkQuestions } from "./bulkQuestions";
-import { BULK_INVITE_CSV_TEMPLATE, invitesToCsv, parseBulkInviteInput } from "../room-and-invites/bulkInvites";
+import {
+  BULK_INVITE_CSV_TEMPLATE,
+  buildMailtoInviteUrl,
+  downloadInviteIcsFile,
+  invitesToCsv,
+  parseBulkInviteInput,
+} from "../room-and-invites/bulkInvites";
 import { DashboardLayout } from "../app/DashboardLayout";
 import { IdCheckQueue } from "../identity/IdCheckQueue";
 import { PROFILES } from "../app/profiles";
@@ -218,9 +228,13 @@ export function AdminPanel() {
   const [invites, setInvites] = useState([]);
   const [auditLogs, setAuditLogs] = useState([]);
   const [inviteCandidate, setInviteCandidate] = useState("");
+  const [inviteEmail, setInviteEmail] = useState("");
   const [inviteProfile, setInviteProfile] = useState("hiring");
   const [inviteSkill, setInviteSkill] = useState("");
   const [inviteQuestionCount, setInviteQuestionCount] = useState("");
+  const [invitePassScore, setInvitePassScore] = useState("");
+  const [inviteMinTrust, setInviteMinTrust] = useState("");
+  const [inviteStartsAt, setInviteStartsAt] = useState("");
   const [inviteMaxUses, setInviteMaxUses] = useState(1);
   const [inviteHours, setInviteHours] = useState(48);
   const [inviteRefShot, setInviteRefShot] = useState("");
@@ -233,9 +247,26 @@ export function AdminPanel() {
   const [bulkInviteCreated, setBulkInviteCreated] = useState([]);
   const [bulkInviteCopied, setBulkInviteCopied] = useState(false);
   const [inviteError, setInviteError] = useState("");
+  const [inviteNotice, setInviteNotice] = useState("");
   const [inviteBusy, setInviteBusy] = useState(false);
   const [questionsPerSitting, setQuestionsPerSitting] = useState(30);
+  const [passScorePercent, setPassScorePercent] = useState(60);
+  const [minTrustScore, setMinTrustScore] = useState(70);
   const [settingSaved, setSettingSaved] = useState("");
+  const [emailSettings, setEmailSettings] = useState(null);
+  const [smtpOpen, setSmtpOpen] = useState(false);
+  const [smtpHost, setSmtpHost] = useState("");
+  const [smtpPort, setSmtpPort] = useState("587");
+  const [smtpUser, setSmtpUser] = useState("");
+  const [smtpPassword, setSmtpPassword] = useState("");
+  const [smtpFrom, setSmtpFrom] = useState("");
+  const [smtpUseTls, setSmtpUseTls] = useState(true);
+  const [smtpBusy, setSmtpBusy] = useState(false);
+  const [smtpMsg, setSmtpMsg] = useState("");
+  const [smtpErr, setSmtpErr] = useState("");
+  const [emailSubjectDraft, setEmailSubjectDraft] = useState("");
+  const [emailNoteDraft, setEmailNoteDraft] = useState("");
+  const [sendEmailBusy, setSendEmailBusy] = useState(false);
   const [aiSettings, setAiSettings] = useState(null);
   const [aiProvider, setAiProvider] = useState("auto");
   const [aiDefaultCount, setAiDefaultCount] = useState(30);
@@ -285,7 +316,25 @@ export function AdminPanel() {
       listStaffQuestions().then((rows) => { if (!cancelled) setQuestions(rows); }).catch(() => undefined);
       listInvites().then((rows) => { if (!cancelled) setInvites(rows); }).catch(() => undefined);
       listAuditLogs().then((rows) => { if (!cancelled) setAuditLogs(rows); }).catch(() => undefined);
-      getAdminSettings().then((cfg) => { if (!cancelled) setQuestionsPerSitting(cfg.questionsPerSitting); }).catch(() => undefined);
+      getAdminSettings()
+        .then((cfg) => {
+          if (cancelled) return;
+          setQuestionsPerSitting(cfg.questionsPerSitting);
+          if (cfg.passScorePercent !== undefined) setPassScorePercent(cfg.passScorePercent);
+          if (cfg.minTrustScore !== undefined) setMinTrustScore(cfg.minTrustScore);
+        })
+        .catch(() => undefined);
+      getEmailSettings()
+        .then((cfg) => {
+          if (cancelled) return;
+          setEmailSettings(cfg);
+          setSmtpHost(cfg.host || "");
+          setSmtpPort(String(cfg.port || 587));
+          setSmtpUser(cfg.user || "");
+          setSmtpFrom(cfg.sender || "");
+          setSmtpUseTls(cfg.useTls !== false);
+        })
+        .catch(() => undefined);
       getAiSettings()
         .then((cfg) => {
           if (cancelled) return;
@@ -306,9 +355,27 @@ export function AdminPanel() {
   useEffect(() => {
     if (tab === "questions") {
       listStaffQuestions().then(setQuestions).catch(() => undefined);
-      getAdminSettings().then((cfg) => setQuestionsPerSitting(cfg.questionsPerSitting)).catch(() => undefined);
+      getAdminSettings()
+        .then((cfg) => {
+          setQuestionsPerSitting(cfg.questionsPerSitting);
+          if (cfg.passScorePercent !== undefined) setPassScorePercent(cfg.passScorePercent);
+          if (cfg.minTrustScore !== undefined) setMinTrustScore(cfg.minTrustScore);
+        })
+        .catch(() => undefined);
     }
-    if (tab === "invites") listInvites().then(setInvites).catch(() => undefined);
+    if (tab === "invites") {
+      listInvites().then(setInvites).catch(() => undefined);
+      getEmailSettings()
+        .then((cfg) => {
+          setEmailSettings(cfg);
+          setSmtpHost(cfg.host || "");
+          setSmtpPort(String(cfg.port || 587));
+          setSmtpUser(cfg.user || "");
+          setSmtpFrom(cfg.sender || "");
+          setSmtpUseTls(cfg.useTls !== false);
+        })
+        .catch(() => undefined);
+    }
     if (tab === "audit") listAuditLogs().then(setAuditLogs).catch(() => undefined);
     if (tab === "ai-generate" || tab === "ai-keys") {
       getAiSettings()
@@ -708,35 +775,77 @@ export function AdminPanel() {
                 >
                   + Add skill
                 </button>
-                <label className="inline-flex items-center gap-2 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-semibold text-slate-700">
-                  <span>Questions / student</span>
-                  <input
-                    type="number"
-                    min={0}
-                    max={200}
-                    title="0 assigns all unused questions; set e.g. 5 or 10 so students receive separate subsets."
-                    className="h-7 w-16 rounded-md border border-slate-300 bg-white px-2 text-xs font-semibold text-slate-900"
-                    value={questionsPerSitting}
-                    onChange={(event) => {
-                      setQuestionsPerSitting(Math.max(0, Number(event.target.value) || 0));
-                      setSettingSaved("");
-                    }}
-                  />
+                <div className="inline-flex flex-wrap items-center gap-2 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-semibold text-slate-700">
+                  <label className="inline-flex items-center gap-1.5">
+                    <span>Questions / student</span>
+                    <input
+                      type="number"
+                      min={0}
+                      max={200}
+                      title="0 assigns all unused questions; set e.g. 5 or 10 so students receive separate subsets."
+                      className="h-7 w-16 rounded-md border border-slate-300 bg-white px-2 text-xs font-semibold text-slate-900"
+                      value={questionsPerSitting}
+                      onChange={(event) => {
+                        setQuestionsPerSitting(Math.max(0, Number(event.target.value) || 0));
+                        setSettingSaved("");
+                      }}
+                    />
+                  </label>
+                  <label className="inline-flex items-center gap-1.5 border-l border-slate-200 pl-2">
+                    <span>Pass %</span>
+                    <input
+                      type="number"
+                      min={0}
+                      max={100}
+                      step={1}
+                      title="Minimum overall percentage required to mark a candidate Shortlisted."
+                      className="h-7 w-16 rounded-md border border-slate-300 bg-white px-2 text-xs font-semibold text-slate-900"
+                      value={passScorePercent}
+                      onChange={(event) => {
+                        setPassScorePercent(Math.min(100, Math.max(0, Number(event.target.value) || 0)));
+                        setSettingSaved("");
+                      }}
+                    />
+                  </label>
+                  <label className="inline-flex items-center gap-1.5 border-l border-slate-200 pl-2">
+                    <span>Min trust %</span>
+                    <input
+                      type="number"
+                      min={0}
+                      max={100}
+                      step={1}
+                      title="Minimum integrity trust score before auto-flagging a candidate for review."
+                      className="h-7 w-16 rounded-md border border-slate-300 bg-white px-2 text-xs font-semibold text-slate-900"
+                      value={minTrustScore}
+                      onChange={(event) => {
+                        setMinTrustScore(Math.min(100, Math.max(0, Number(event.target.value) || 0)));
+                        setSettingSaved("");
+                      }}
+                    />
+                  </label>
                   <button
                     type="button"
                     className={UI.miniPrimary}
                     onClick={() => {
-                      void updateAdminSettings(questionsPerSitting)
+                      void updateAdminSettings({
+                        questionsPerSitting,
+                        passScorePercent,
+                        minTrustScore,
+                      })
                         .then((res) => {
                           setQuestionsPerSitting(res.questionsPerSitting);
-                          setSettingSaved(res.questionsPerSitting === 0 ? "All unused" : `${res.questionsPerSitting}/student saved`);
+                          if (res.passScorePercent !== undefined) setPassScorePercent(res.passScorePercent);
+                          if (res.minTrustScore !== undefined) setMinTrustScore(res.minTrustScore);
+                          setSettingSaved(
+                            `${res.questionsPerSitting === 0 ? "All Qs" : `${res.questionsPerSitting}/student`} · Pass >= ${res.passScorePercent ?? passScorePercent}% · Trust >= ${res.minTrustScore ?? minTrustScore}%`,
+                          );
                         })
                         .catch(() => undefined);
                     }}
                   >
                     Save
                   </button>
-                </label>
+                </div>
                 {settingSaved ? <span className="text-xs font-medium text-emerald-700">{settingSaved}</span> : null}
                 {visibleQuestions.some((q) => Boolean(q.assignedTo)) ? (
                   <button
@@ -1310,8 +1419,194 @@ export function AdminPanel() {
             saveCsvFile(`${filenamePrefix}-${stamp}.csv`, invitesToCsv(list, inviteBaseUrl));
           };
 
+          const sendEmailsForCodes = async (codes, recipientsOverride) => {
+            if (!codes.length) return;
+            setInviteError("");
+            setInviteNotice("");
+            setSendEmailBusy(true);
+            try {
+              const res = await sendInviteEmails({
+                codes,
+                recipients: recipientsOverride ?? {},
+                subject: emailSubjectDraft.trim() || undefined,
+                note: emailNoteDraft.trim() || undefined,
+              });
+              const refreshed = await listInvites();
+              setInvites(refreshed);
+              if (res.sentCount > 0 && res.failedCount === 0) {
+                setInviteNotice(`Sent ${res.sentCount} calendar email invite${res.sentCount === 1 ? "" : "s"} (.ics attached).`);
+              } else if (res.sentCount > 0) {
+                setInviteNotice(
+                  `Sent ${res.sentCount}, failed ${res.failedCount} (${res.failed[0]?.error || "missing email"}).`,
+                );
+              } else {
+                setInviteError(res.failed[0]?.error || "Could not send invite email.");
+              }
+            } catch (err) {
+              setInviteError(err instanceof Error ? err.message : "Could not send invite email.");
+            } finally {
+              setSendEmailBusy(false);
+            }
+          };
+
+          const triggerCalendarDownload = (inv) => {
+            if (!inv?.code) return;
+            void downloadInviteCalendar(inv.code).catch(() => downloadInviteIcsFile(inv, inviteBaseUrl));
+          };
+
+          const unemailedWithAddress = invites.filter(
+            (inv) => !inv.revoked && inv.usedCount < inv.maxUses && inv.candidateEmail && !inv.emailedAt,
+          );
+
           return (
-            <div className="grid grid-cols-1 items-start gap-5 xl:grid-cols-[440px_minmax(0,1fr)]">
+            <div className="grid gap-5">
+              <section className={UI.card}>
+                <header className={UI.cardHead}>
+                  <div>
+                    <h2 className={UI.cardTitle}>Email &amp; Calendar Delivery</h2>
+                    <p className={UI.cardSub}>
+                      Default hiring cutoffs: Score &ge; <strong>{passScorePercent}%</strong> &middot; Trust &ge;{" "}
+                      <strong>{minTrustScore}%</strong> (edit in Question Studio).{" "}
+                      {emailSettings?.configured
+                        ? `SMTP ready (${emailSettings.sender})`
+                        : "Configure SMTP for 1-click backend sends, or use instant .ics calendar & mail app buttons below."}
+                    </p>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className={pillClass(emailSettings?.configured ? "live" : "warn")}>
+                      {emailSettings?.configured ? "SMTP Connected" : "SMTP Not Set"}
+                    </span>
+                    <button
+                      type="button"
+                      className={UI.btnSecondary}
+                      onClick={() => setSmtpOpen((open) => !open)}
+                    >
+                      {smtpOpen ? "Hide SMTP Setup" : "Configure SMTP & Copy"}
+                    </button>
+                  </div>
+                </header>
+                {smtpOpen ? (
+                  <form
+                    className="grid gap-3.5 border-t border-slate-100 px-5 py-4"
+                    onSubmit={(event) => {
+                      event.preventDefault();
+                      setSmtpBusy(true);
+                      setSmtpErr("");
+                      setSmtpMsg("");
+                      void updateEmailSettings({
+                        smtpHost: smtpHost.trim(),
+                        smtpPort: Math.max(1, Math.min(65535, Number(smtpPort) || 587)),
+                        smtpUser: smtpUser.trim(),
+                        smtpPassword: smtpPassword.trim() || undefined,
+                        smtpFrom: smtpFrom.trim(),
+                        smtpUseTls,
+                      })
+                        .then((cfg) => {
+                          setEmailSettings(cfg);
+                          setSmtpPassword("");
+                          setSmtpMsg(cfg.configured ? `SMTP saved (${cfg.host}:${cfg.port}).` : "SMTP cleared.");
+                        })
+                        .catch((err) => setSmtpErr(err instanceof Error ? err.message : "Could not save SMTP settings."))
+                        .finally(() => setSmtpBusy(false));
+                    }}
+                  >
+                    <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-5">
+                      <label className={UI.field}>
+                        <span className={UI.label}>SMTP Host</span>
+                        <input
+                          type="text"
+                          className={UI.input}
+                          placeholder="smtp.gmail.com"
+                          value={smtpHost}
+                          onChange={(e) => setSmtpHost(e.target.value)}
+                        />
+                      </label>
+                      <label className={UI.field}>
+                        <span className={UI.label}>Port</span>
+                        <input
+                          type="number"
+                          min={1}
+                          max={65535}
+                          className={UI.input}
+                          value={smtpPort}
+                          onChange={(e) => setSmtpPort(e.target.value)}
+                        />
+                      </label>
+                      <label className={UI.field}>
+                        <span className={UI.label}>Username</span>
+                        <input
+                          type="text"
+                          className={UI.input}
+                          placeholder="hiring@company.com"
+                          value={smtpUser}
+                          onChange={(e) => setSmtpUser(e.target.value)}
+                        />
+                      </label>
+                      <label className={UI.field}>
+                        <span className={UI.label}>
+                          App Password {emailSettings?.hasPassword ? `(${emailSettings.maskedPassword})` : ""}
+                        </span>
+                        <input
+                          type="password"
+                          className={UI.input}
+                          placeholder={emailSettings?.hasPassword ? "Leave blank to keep saved" : "Enter SMTP password"}
+                          value={smtpPassword}
+                          onChange={(e) => setSmtpPassword(e.target.value)}
+                        />
+                      </label>
+                      <label className={UI.field}>
+                        <span className={UI.label}>Sender From</span>
+                        <input
+                          type="text"
+                          className={UI.input}
+                          placeholder="Talent Team <hiring@company.com>"
+                          value={smtpFrom}
+                          onChange={(e) => setSmtpFrom(e.target.value)}
+                        />
+                      </label>
+                    </div>
+                    <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                      <label className={UI.field}>
+                        <span className={UI.label}>Default Email Subject Override (Optional)</span>
+                        <input
+                          type="text"
+                          className={UI.input}
+                          placeholder="Your Proctor Assessment Invitation"
+                          value={emailSubjectDraft}
+                          onChange={(e) => setEmailSubjectDraft(e.target.value)}
+                        />
+                      </label>
+                      <label className={UI.field}>
+                        <span className={UI.label}>Custom Recruiter Instructions (Optional)</span>
+                        <input
+                          type="text"
+                          className={UI.input}
+                          placeholder="Keep government ID & phone camera ready before joining."
+                          value={emailNoteDraft}
+                          onChange={(e) => setEmailNoteDraft(e.target.value)}
+                        />
+                      </label>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-3">
+                      <label className="inline-flex items-center gap-2 text-xs font-semibold text-slate-700">
+                        <input
+                          type="checkbox"
+                          checked={smtpUseTls}
+                          onChange={(e) => setSmtpUseTls(e.target.checked)}
+                        />
+                        Use STARTTLS encryption
+                      </label>
+                      <button type="submit" className={UI.btnPrimary} disabled={smtpBusy}>
+                        {smtpBusy ? "Saving..." : "Save SMTP Settings"}
+                      </button>
+                      {smtpErr ? <span className="text-xs font-medium text-red-700">{smtpErr}</span> : null}
+                      {smtpMsg ? <span className="text-xs font-semibold text-emerald-700">{smtpMsg}</span> : null}
+                    </div>
+                  </form>
+                ) : null}
+              </section>
+
+              <div className="grid grid-cols-1 items-start gap-5 xl:grid-cols-[440px_minmax(0,1fr)]">
               <section className={UI.card}>
                 <header className={UI.cardHead}>
                   <div>
@@ -1358,12 +1653,17 @@ export function AdminPanel() {
                     onSubmit={(event) => {
                       event.preventDefault();
                       setInviteError("");
+                      setInviteNotice("");
                       setInviteBusy(true);
                       void createInvite({
                         candidateName: inviteCandidate.trim() || undefined,
+                        candidateEmail: inviteEmail.trim() || undefined,
                         profileId: inviteProfile,
                         skill: inviteSkill || undefined,
                         questionCount: inviteQuestionCount.trim() ? Math.max(1, Number(inviteQuestionCount) || 1) : undefined,
+                        passScorePercent: invitePassScore.trim() ? Math.min(100, Math.max(0, Number(invitePassScore))) : undefined,
+                        minTrustScore: inviteMinTrust.trim() ? Math.min(100, Math.max(0, Number(inviteMinTrust))) : undefined,
+                        startsAt: inviteStartsAt ? new Date(inviteStartsAt).toISOString() : undefined,
                         refShot: inviteRefShot || undefined,
                         maxUses: Math.min(100, Math.max(1, Number(inviteMaxUses) || 1)),
                         expiresHours: Math.min(720, Math.max(1, Number(inviteHours) || 48)),
@@ -1371,7 +1671,11 @@ export function AdminPanel() {
                         .then((created) => {
                           setCreatedInvite(created);
                           setInviteCandidate("");
+                          setInviteEmail("");
                           setInviteQuestionCount("");
+                          setInvitePassScore("");
+                          setInviteMinTrust("");
+                          setInviteStartsAt("");
                           setInviteRefShot("");
                           return listInvites().then(setInvites);
                         })
@@ -1391,12 +1695,59 @@ export function AdminPanel() {
                         />
                       </label>
                       <label className={UI.field}>
+                        <span className={UI.label}>Candidate email (for delivery &amp; .ics)</span>
+                        <input
+                          type="email"
+                          className={UI.input}
+                          placeholder="candidate@example.com"
+                          value={inviteEmail}
+                          onChange={(event) => setInviteEmail(event.target.value)}
+                        />
+                      </label>
+                    </div>
+                    <div className="grid grid-cols-1 items-end gap-3.5 sm:grid-cols-2">
+                      <label className={UI.field}>
                         <span className={UI.label}>Exam profile</span>
                         <select className={UI.select} value={inviteProfile} onChange={(event) => setInviteProfile(event.target.value)}>
                           {PROFILES.map((item) => (
                             <option key={item.id} value={item.id}>{item.label}</option>
                           ))}
                         </select>
+                      </label>
+                      <label className={UI.field}>
+                        <span className={UI.label}>Scheduled opens at (optional)</span>
+                        <input
+                          type="datetime-local"
+                          className={UI.input}
+                          value={inviteStartsAt}
+                          onChange={(event) => setInviteStartsAt(event.target.value)}
+                        />
+                      </label>
+                    </div>
+                    <div className="grid grid-cols-2 items-end gap-3.5">
+                      <label className={UI.field}>
+                        <span className={UI.label}>Pass score % (default {passScorePercent})</span>
+                        <input
+                          type="number"
+                          min={0}
+                          max={100}
+                          className={UI.input}
+                          placeholder={`${passScorePercent}%`}
+                          value={invitePassScore}
+                          onChange={(event) => setInvitePassScore(event.target.value)}
+                        />
+                      </label>
+                      <label className={UI.field}>
+                        <span className={UI.label}>Min trust % (default {minTrustScore})</span>
+                        <input
+                          type="number"
+                          min={0}
+                          max={100}
+                          className={UI.input}
+                          placeholder={`${minTrustScore}%`}
+                          value={inviteMinTrust}
+                          onChange={(event) => setInviteMinTrust(event.target.value)}
+                        />
                       </label>
                     </div>
 
@@ -1514,6 +1865,32 @@ export function AdminPanel() {
                           >
                             Copy code
                           </button>
+                          <button
+                            type="button"
+                            className={UI.miniSubtle}
+                            onClick={() => triggerCalendarDownload(createdInvite)}
+                          >
+                            Download .ics
+                          </button>
+                          {createdInvite.candidateEmail ? (
+                            <>
+                              <button
+                                type="button"
+                                className={UI.miniSubtle}
+                                disabled={sendEmailBusy || !emailSettings?.configured}
+                                title={emailSettings?.configured ? "Send HTML invite + .ics via SMTP" : "Configure SMTP above to send from server"}
+                                onClick={() => void sendEmailsForCodes([createdInvite.code])}
+                              >
+                                Send email
+                              </button>
+                              <a
+                                className={UI.miniSubtle}
+                                href={buildMailtoInviteUrl(createdInvite, inviteBaseUrl, emailSubjectDraft, emailNoteDraft)}
+                              >
+                                Mail app
+                              </a>
+                            </>
+                          ) : null}
                         </div>
                       </div>
                     ) : null}
@@ -1557,6 +1934,9 @@ export function AdminPanel() {
                         profileId: inviteProfile,
                         skill: inviteSkill || undefined,
                         questionCount: inviteQuestionCount.trim() ? Math.max(1, Number(inviteQuestionCount) || 1) : undefined,
+                        passScorePercent: invitePassScore.trim() ? Math.min(100, Math.max(0, Number(invitePassScore))) : undefined,
+                        minTrustScore: inviteMinTrust.trim() ? Math.min(100, Math.max(0, Number(inviteMinTrust))) : undefined,
+                        startsAt: inviteStartsAt ? new Date(inviteStartsAt).toISOString() : undefined,
                         maxUses: Math.min(100, Math.max(1, Number(inviteMaxUses) || 1)),
                         expiresHours: Math.min(720, Math.max(1, Number(inviteHours) || 48)),
                       })
@@ -1673,7 +2053,7 @@ export function AdminPanel() {
                           <textarea
                             rows={5}
                             className={UI.textarea}
-                            placeholder={"candidate_name,skill,question_count\nAsha Rao,Python,30\nVikram Sen,SQL,30"}
+                            placeholder={"candidate_name,email,skill,question_count,pass_score_percent,starts_at\nAsha Rao,asha@example.com,Python,30,70,2026-12-30T10:00:00Z\nVikram Sen,vikram@example.com,SQL,30,65,"}
                             value={bulkInviteRaw}
                             onChange={(event) => setBulkInviteRaw(event.target.value)}
                           />
@@ -1784,6 +2164,23 @@ export function AdminPanel() {
                           >
                             {bulkInviteCopied ? "Copied all links ✓" : "Copy all links"}
                           </button>
+                          {bulkInviteCreated.some((inv) => inv.candidateEmail) ? (
+                            <button
+                              type="button"
+                              className={UI.miniPrimary}
+                              disabled={sendEmailBusy || !emailSettings?.configured}
+                              title={emailSettings?.configured ? "Email all invited candidates + attach .ics" : "Configure SMTP above to bulk-email invites"}
+                              onClick={() =>
+                                void sendEmailsForCodes(
+                                  bulkInviteCreated.filter((inv) => inv.candidateEmail).map((inv) => inv.code),
+                                )
+                              }
+                            >
+                              {sendEmailBusy
+                                ? "Sending..."
+                                : `Email ${bulkInviteCreated.filter((inv) => inv.candidateEmail).length} candidates`}
+                            </button>
+                          ) : null}
                         </div>
                       </div>
                     ) : null}
@@ -1809,27 +2206,40 @@ export function AdminPanel() {
                     <h2 className={UI.cardTitle}>Issued invites</h2>
                     <p className={UI.cardSub}>{invites.length} active or historical invite codes</p>
                   </div>
-                  {invites.length > 0 ? (
-                    <button
-                      type="button"
-                      className={UI.btnSecondary}
-                      onClick={() => exportInvitesCsv(invites, "proctor-all-invites")}
-                    >
-                      Export Links CSV
-                    </button>
-                  ) : null}
+                  <div className="flex flex-wrap items-center gap-2">
+                    {unemailedWithAddress.length > 0 && emailSettings?.configured ? (
+                      <button
+                        type="button"
+                        className={UI.btnPrimary}
+                        disabled={sendEmailBusy}
+                        onClick={() => void sendEmailsForCodes(unemailedWithAddress.map((i) => i.code))}
+                      >
+                        {sendEmailBusy ? "Sending..." : `Send ${unemailedWithAddress.length} Unemailed`}
+                      </button>
+                    ) : null}
+                    {invites.length > 0 ? (
+                      <button
+                        type="button"
+                        className={UI.btnSecondary}
+                        onClick={() => exportInvitesCsv(invites, "proctor-all-invites")}
+                      >
+                        Export Links CSV
+                      </button>
+                    ) : null}
+                  </div>
                 </header>
+                {inviteNotice ? <div className="px-5 pt-3"><p className={UI.successBox}>{inviteNotice}</p></div> : null}
             <div className="overflow-x-auto">
               <table className="w-full border-collapse">
                 <thead>
                   <tr>
                     <th className={UI.th}>Code</th>
                     <th className={UI.th}>Candidate</th>
-                    <th className={UI.th}>Profile</th>
+                    <th className={UI.th}>Profile &amp; Cutoffs</th>
                     <th className={UI.th}>Skill</th>
                     <th className={UI.th}>ID Photo</th>
                     <th className={UI.th}>Uses</th>
-                    <th className={UI.th}>Expires</th>
+                    <th className={UI.th}>Schedule &amp; Delivery</th>
                     <th className={UI.th}>Actions</th>
                   </tr>
                 </thead>
@@ -1841,8 +2251,18 @@ export function AdminPanel() {
                         <td className={`${UI.td} ${UI.mono}`}>
                           <strong className="text-[#0e2744]">{inv.code}</strong>
                         </td>
-                        <td className={UI.td}>{inv.candidateName ?? "Open"}</td>
-                        <td className={UI.td}>{inv.profileId}</td>
+                        <td className={UI.td}>
+                          <div className="font-medium text-slate-900">{inv.candidateName ?? "Open"}</div>
+                          {inv.candidateEmail ? (
+                            <div className="text-xs text-slate-500">{inv.candidateEmail}</div>
+                          ) : null}
+                        </td>
+                        <td className={UI.td}>
+                          <div>{inv.profileId}</div>
+                          <div className="text-[11px] text-slate-500">
+                            Pass {inv.passScorePercent ?? passScorePercent}% · Trust {inv.minTrustScore ?? minTrustScore}%
+                          </div>
+                        </td>
                         <td className={UI.td}>
                           <span className={UI.kindPill}>{inv.skill || "All skills"}</span>
                         </td>
@@ -1857,7 +2277,13 @@ export function AdminPanel() {
                           )}
                         </td>
                         <td className={`${UI.td} text-xs text-slate-500 whitespace-nowrap`}>
-                          {inv.expiresAt ? when(inv.expiresAt) : "Never"}
+                          {inv.startsAt ? (
+                            <div>Opens: {when(inv.startsAt)}</div>
+                          ) : null}
+                          <div>Exp: {inv.expiresAt ? when(inv.expiresAt) : "Never"}</div>
+                          {inv.emailedAt ? (
+                            <span className="inline-block font-semibold text-emerald-700">Emailed {when(inv.emailedAt)}</span>
+                          ) : null}
                         </td>
                         <td className={UI.td}>
                           <div className="flex flex-wrap items-center gap-1.5">
@@ -1869,6 +2295,34 @@ export function AdminPanel() {
                             >
                               Copy link
                             </button>
+                            <button
+                              type="button"
+                              className={UI.miniSubtle}
+                              disabled={exhausted}
+                              title="Download .ics calendar invite"
+                              onClick={() => triggerCalendarDownload(inv)}
+                            >
+                              .ics
+                            </button>
+                            {inv.candidateEmail ? (
+                              <>
+                                <button
+                                  type="button"
+                                  className={UI.miniSubtle}
+                                  disabled={exhausted || sendEmailBusy || !emailSettings?.configured}
+                                  title={emailSettings?.configured ? `Email ${inv.candidateEmail}` : "Configure SMTP above for server send"}
+                                  onClick={() => void sendEmailsForCodes([inv.code])}
+                                >
+                                  Email
+                                </button>
+                                <a
+                                  className={UI.miniSubtle}
+                                  href={buildMailtoInviteUrl(inv, inviteBaseUrl, emailSubjectDraft, emailNoteDraft)}
+                                >
+                                  Mail app
+                                </a>
+                              </>
+                            ) : null}
                             <button
                               type="button"
                               className={UI.miniSubtle}
@@ -1897,6 +2351,7 @@ export function AdminPanel() {
               </table>
             </div>
           </section>
+        </div>
         </div>
           );
         })()

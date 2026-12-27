@@ -109,6 +109,17 @@ INVITE_RATE_LIMIT = max(10, env_int("PROCTOR_INVITE_RATE_LIMIT", 20))
 CANDIDATE_FLOW_RATE_LIMIT = max(20, env_int("PROCTOR_CANDIDATE_FLOW_RATE_LIMIT", 200))
 ENCRYPT_SNAPSHOTS = env_bool("PROCTOR_ENCRYPT_SNAPSHOTS", True)
 QUESTIONS_PER_ATTEMPT_DEFAULT = max(0, env_int("PROCTOR_QUESTIONS_PER_ATTEMPT", 30))
+try:
+    PASS_SCORE_PERCENT_DEFAULT = max(0.0, min(100.0, float(os.environ.get("PROCTOR_PASS_SCORE_PERCENT", "60").strip() or "60")))
+except ValueError:
+    PASS_SCORE_PERCENT_DEFAULT = 60.0
+MIN_TRUST_SCORE_DEFAULT = max(0, min(100, env_int("PROCTOR_MIN_TRUST_SCORE", 70)))
+SMTP_HOST = (os.environ.get("PROCTOR_SMTP_HOST") or os.environ.get("SMTP_HOST") or "").strip()
+SMTP_PORT = env_int("PROCTOR_SMTP_PORT", env_int("SMTP_PORT", 587))
+SMTP_USER = (os.environ.get("PROCTOR_SMTP_USER") or os.environ.get("SMTP_USER") or "").strip()
+SMTP_PASSWORD = os.environ.get("PROCTOR_SMTP_PASSWORD") or os.environ.get("SMTP_PASS") or os.environ.get("SMTP_PASSWORD") or ""
+SMTP_FROM = (os.environ.get("PROCTOR_SMTP_FROM") or os.environ.get("SMTP_FROM") or "").strip()
+SMTP_USE_TLS = env_bool("PROCTOR_SMTP_TLS", env_bool("SMTP_TLS", True))
 AUTO_REPLENISH_AI = env_bool("PROCTOR_AI_AUTO_REPLENISH", True)
 SERVER_HOST = os.environ.get("HOST") or os.environ.get("PROCTOR_HOST", "127.0.0.1")
 SERVER_PORT = env_int("PORT", env_int("PROCTOR_PORT", 8000))

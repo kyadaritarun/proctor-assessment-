@@ -356,8 +356,15 @@ def init_db() -> None:
             ensure_column(conn, "id_checks", "detect_reason", "TEXT")
             ensure_column(conn, "id_checks", "check_token", "TEXT")
             ensure_column(conn, "invites", "revoked", "INTEGER NOT NULL DEFAULT 0")
+            ensure_column(conn, "invites", "candidate_email", "TEXT")
+            ensure_column(conn, "invites", "pass_score_percent", "REAL")
+            ensure_column(conn, "invites", "min_trust_score", "INTEGER")
+            ensure_column(conn, "invites", "starts_at", "TEXT")
+            ensure_column(conn, "invites", "emailed_at", "TEXT")
             ensure_column(conn, "attempts", "candidate_ua_hash", "TEXT")
             ensure_column(conn, "attempts", "offline_grace_ms", "BIGINT NOT NULL DEFAULT 0")
+            ensure_column(conn, "attempts", "pass_score_percent", "REAL")
+            ensure_column(conn, "attempts", "min_trust_score", "INTEGER")
             conn.executescript(
                 """
                 CREATE INDEX IF NOT EXISTS idx_attempts_status_started ON attempts(status, started_at DESC);

@@ -126,8 +126,34 @@ export function getAdminSettings() {
   return request("/api/admin/settings");
 }
 
-export function updateAdminSettings(questionsPerSitting) {
-  return request("/api/admin/settings", { method: "PUT", body: JSON.stringify({ questionsPerSitting }) });
+export function updateAdminSettings(settingsOrCount) {
+  const payload =
+    typeof settingsOrCount === "number"
+      ? { questionsPerSitting: settingsOrCount }
+      : {
+          ...(settingsOrCount?.questionsPerSitting !== undefined
+            ? { questionsPerSitting: settingsOrCount.questionsPerSitting }
+            : {}),
+          ...(settingsOrCount?.passScorePercent !== undefined
+            ? { passScorePercent: settingsOrCount.passScorePercent }
+            : {}),
+          ...(settingsOrCount?.minTrustScore !== undefined
+            ? { minTrustScore: settingsOrCount.minTrustScore }
+            : {}),
+        };
+  return request("/api/admin/settings", { method: "PUT", body: JSON.stringify(payload) });
+}
+
+export function getEmailSettings() {
+  return request("/api/admin/email-settings", {}, undefined, "admin");
+}
+
+export function updateEmailSettings(body) {
+  return request("/api/admin/email-settings", { method: "PUT", body: JSON.stringify(body) }, undefined, "admin");
+}
+
+export function sendInviteEmails(body) {
+  return request("/api/admin/invites/send", { method: "POST", body: JSON.stringify(body) }, undefined, "admin");
 }
 
 export function releaseAssignedQuestions(body) {
@@ -390,14 +416,23 @@ export function adminSummary() {
   return request("/api/admin/summary");
 }
 
-export async function downloadCsv(path, filename, portal) {
+export async function downloadAuthFile(path, filename, portal) {
   const token = staffTokenValue(portal);
   const response = await fetch(apiUrl(path), { headers: token ? { Authorization: `Bearer ${token}` } : {} });
   if (response.status === 401) {
     setStaffToken("", portal);
     throw new StaffAuthError();
   }
-  if (!response.ok) throw new Error(`Server returned ${response.status}`);
+  if (!response.ok) {
+    let detail = `Server returned ${response.status}`;
+    try {
+      const payload = await response.json();
+      if (payload?.detail) detail = String(payload.detail);
+    } catch {
+      // Ignore non-JSON error bodies.
+    }
+    throw new Error(detail);
+  }
   const blob = await response.blob();
   const url = URL.createObjectURL(blob);
   const link = document.createElement("a");
@@ -405,6 +440,27 @@ export async function downloadCsv(path, filename, portal) {
   link.download = filename;
   link.click();
   URL.revokeObjectURL(url);
+}
+
+export function downloadCsv(path, filename, portal) {
+  return downloadAuthFile(path, filename, portal);
+}
+
+export function downloadPdf(path, filename, portal) {
+  return downloadAuthFile(path, filename, portal);
+}
+
+export function downloadInviteCalendar(code) {
+  const clean = encodeURIComponent(String(code || "").trim().toUpperCase());
+  return downloadAuthFile(`/api/admin/invites/${clean}/calendar.ics`, `${code}-invite.ics`, "admin");
+}
+
+export function downloadAttemptScorecardPdf(attemptId) {
+  return downloadPdf(
+    `/api/attempts/${encodeURIComponent(attemptId)}/scorecard.pdf`,
+    `${attemptId}-scorecard.pdf`,
+    "proctor",
+  );
 }
 
 export async function fetchProctorMediaUrl(path) {

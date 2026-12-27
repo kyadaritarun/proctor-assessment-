@@ -12,13 +12,14 @@ from fastapi import HTTPException
 from core import config
 from core.schemas import AnswerSheetItem, AttemptOut
 from routes import questions
+from services import hiring_service
 
 _ATTEMPT_META_COLS = (
     "id, candidate_name, profile_id, skill, exam_title, duration_ms, status, started_at, "
     "submitted_at, correct, choice_count, answers_json, written_scores_json, candidate_token, "
     "invite_code, question_order_json, paused_at, extra_ms, proctor_message, proctor_message_at, "
     "terminated_reason, last_heartbeat_at, heartbeat_lost_at, live_at, id_check_id, "
-    "room_session_id, room_scan_path, candidate_ua_hash, offline_grace_ms"
+    "room_session_id, room_scan_path, candidate_ua_hash, offline_grace_ms, pass_score_percent, min_trust_score"
 )
 
 CRITICAL_SIGNALS = {
@@ -375,9 +376,11 @@ def _list_attempt_summaries(conn: sqlite3.Connection, limit: int | None = 250) -
         q_by_skill[skill_key].append(qid)
         all_q_ids.append(qid)
 
+    default_pass_pct, default_min_trust = hiring_service.get_cutoff_settings(conn)
     now = config.now_utc()
     server_now = now.isoformat()
     out: list[AttemptOut] = []
+    percentile_inputs: list[tuple[str, str | None, str, float | None]] = []
     for row in rows:
         aid = str(row["id"])
         keys = row.keys()
@@ -392,13 +395,36 @@ def _list_attempt_summaries(conn: sqlite3.Connection, limit: int | None = 250) -
         written_total = round(sum(float(v) for v in written_scores.values()), 2) if written_scores else None
         parsed_answers: dict[str, str] = json.loads(row["answers_json"] or "{}")
         answered_count, wrong_count, written_count = _attempt_counts(row, parsed_answers, q_meta, q_by_skill, all_q_ids)
+        pass_pct = (
+            float(row["pass_score_percent"])
+            if "pass_score_percent" in keys and row["pass_score_percent"] is not None
+            else default_pass_pct
+        )
+        min_trust = (
+            int(row["min_trust_score"])
+            if "min_trust_score" in keys and row["min_trust_score"] is not None
+            else default_min_trust
+        )
+        outcome = hiring_service.evaluate_attempt_outcome(
+            status=str(row["status"]),
+            correct=row["correct"],
+            choice_count=row["choice_count"],
+            written_score=written_total,
+            written_count=written_count,
+            trust_score=trust_score,
+            pass_score_percent=pass_pct,
+            min_trust_score=min_trust,
+        )
+        skill_val = row["skill"] if "skill" in keys else None
+        overall_pct = outcome["overallPercent"]
+        percentile_inputs.append((aid, skill_val, str(row["status"]), float(overall_pct) if overall_pct is not None else None))
         deadline = deadline_for(row)
         out.append(
             AttemptOut(
                 id=aid,
                 candidateName=row["candidate_name"],
                 profileId=row["profile_id"],
-                skill=row["skill"] if "skill" in keys else None,
+                skill=skill_val,
                 examTitle=row["exam_title"],
                 durationMs=row["duration_ms"],
                 status=row["status"],
@@ -411,6 +437,12 @@ def _list_attempt_summaries(conn: sqlite3.Connection, limit: int | None = 250) -
                 answeredCount=answered_count,
                 wrongCount=wrong_count,
                 writtenCount=written_count,
+                overallPercent=overall_pct,  # type: ignore[arg-type]
+                passScorePercent=float(outcome["passScorePercent"]),  # type: ignore[arg-type]
+                minTrustScore=int(outcome["minTrustScore"]),  # type: ignore[arg-type]
+                verdict=str(outcome["verdict"]),
+                verdictLabel=str(outcome["verdictLabel"]),
+                cohortPercentile=None,
                 flagCount=flag_count,
                 openFlagCount=open_flags,
                 leftCount=left_count,
@@ -438,6 +470,9 @@ def _list_attempt_summaries(conn: sqlite3.Connection, limit: int | None = 250) -
                 events=[],
             )
         )
+    percentiles = hiring_service.compute_cohort_percentiles(percentile_inputs)
+    for item in out:
+        item.cohortPercentile = percentiles.get(item.id)
     return out
 
 
@@ -550,6 +585,71 @@ def load_attempt(
     answered_count = sum(1 for val in parsed_answers.values() if str(val).strip()) if include_results else 0
     wrong_count = sum(1 for item in sheet if item.result == "wrong")
     written_count = sum(1 for item in sheet if item.kind == "written")
+    default_pass_pct, default_min_trust = hiring_service.get_cutoff_settings(conn)
+    pass_pct = (
+        float(row["pass_score_percent"])
+        if "pass_score_percent" in keys and row["pass_score_percent"] is not None
+        else default_pass_pct
+    )
+    min_trust = (
+        int(row["min_trust_score"])
+        if "min_trust_score" in keys and row["min_trust_score"] is not None
+        else default_min_trust
+    )
+    if include_results:
+        outcome = hiring_service.evaluate_attempt_outcome(
+            status=str(row["status"]),
+            correct=row["correct"],
+            choice_count=row["choice_count"],
+            written_score=written_total,
+            written_count=written_count,
+            trust_score=trust_score,
+            pass_score_percent=pass_pct,
+            min_trust_score=min_trust,
+        )
+        cohort_pct: float | None = None
+        if row["status"] != "in_progress" and outcome["overallPercent"] is not None:
+            skill_val_cur = row["skill"] if "skill" in keys else None
+            if skill_val_cur:
+                peer_rows = conn.execute(
+                    "SELECT id, skill, status, correct, choice_count, written_scores_json, question_order_json FROM attempts WHERE status != 'in_progress' AND LOWER(skill) = LOWER(?)",
+                    (skill_val_cur,),
+                ).fetchall()
+            else:
+                peer_rows = conn.execute(
+                    "SELECT id, skill, status, correct, choice_count, written_scores_json, question_order_json FROM attempts WHERE status != 'in_progress' AND skill IS NULL"
+                ).fetchall()
+            peer_entries: list[tuple[str, str | None, str, float | None]] = []
+            q_written_ids = {
+                str(r["id"])
+                for r in conn.execute("SELECT id FROM questions WHERE kind = 'written'").fetchall()
+            }
+            for pr in peer_rows:
+                p_keys = pr.keys()
+                p_ws = json.loads(pr["written_scores_json"] or "{}") if "written_scores_json" in p_keys else {}
+                p_wt = round(sum(float(v) for v in p_ws.values()), 2) if p_ws else None
+                p_wc = 0
+                if "question_order_json" in p_keys and pr["question_order_json"]:
+                    try:
+                        p_wc = sum(
+                            1
+                            for qi in json.loads(pr["question_order_json"])
+                            if isinstance(qi, dict) and str(qi.get("id", "")) in q_written_ids
+                        )
+                    except Exception:
+                        p_wc = 0
+                p_pct = hiring_service.compute_overall_percent(pr["correct"], pr["choice_count"], p_wt, p_wc)
+                peer_entries.append((str(pr["id"]), skill_val_cur, str(pr["status"]), p_pct))
+            cohort_pct = hiring_service.compute_cohort_percentiles(peer_entries).get(str(row["id"]))
+    else:
+        outcome = {
+            "overallPercent": None,
+            "passScorePercent": pass_pct,
+            "minTrustScore": min_trust,
+            "verdict": "in_progress" if row["status"] == "in_progress" else str(row["status"]),
+            "verdictLabel": status_label(str(row["status"])),
+        }
+        cohort_pct = None
     return AttemptOut(
         id=row["id"],
         candidateName=row["candidate_name"],
@@ -567,6 +667,12 @@ def load_attempt(
         answeredCount=answered_count,
         wrongCount=wrong_count,
         writtenCount=written_count,
+        overallPercent=outcome["overallPercent"],  # type: ignore[arg-type]
+        passScorePercent=float(outcome["passScorePercent"]),  # type: ignore[arg-type]
+        minTrustScore=int(outcome["minTrustScore"]),  # type: ignore[arg-type]
+        verdict=str(outcome["verdict"]),
+        verdictLabel=str(outcome["verdictLabel"]),
+        cohortPercentile=cohort_pct,
         flagCount=flag_count,
         openFlagCount=open_flags,
         leftCount=left_count,

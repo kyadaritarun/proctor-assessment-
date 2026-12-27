@@ -101,9 +101,13 @@ class BulkQuestionsIn(BaseModel):
 
 class InviteIn(BaseModel):
     candidateName: str | None = None
+    candidateEmail: str | None = Field(default=None, max_length=160)
     profileId: str = "hiring"
     skill: str | None = None
     questionCount: int | None = Field(default=None, ge=1, le=200)
+    passScorePercent: float | None = Field(default=None, ge=0, le=100)
+    minTrustScore: int | None = Field(default=None, ge=0, le=100)
+    startsAt: str | None = None
     refShot: str | None = None
     maxUses: int = Field(default=1, ge=1, le=100)
     expiresHours: int = Field(default=72, ge=1, le=720)
@@ -111,9 +115,13 @@ class InviteIn(BaseModel):
 
 class BulkInviteItemIn(BaseModel):
     candidateName: str | None = None
+    candidateEmail: str | None = Field(default=None, max_length=160)
     profileId: str | None = None
     skill: str | None = None
     questionCount: int | None = Field(default=None, ge=1, le=200)
+    passScorePercent: float | None = Field(default=None, ge=0, le=100)
+    minTrustScore: int | None = Field(default=None, ge=0, le=100)
+    startsAt: str | None = None
     maxUses: int | None = Field(default=None, ge=1, le=100)
     expiresHours: int | None = Field(default=None, ge=1, le=720)
 
@@ -124,13 +132,34 @@ class BulkInvitesIn(BaseModel):
     profileId: str = "hiring"
     skill: str | None = None
     questionCount: int | None = Field(default=None, ge=1, le=200)
+    passScorePercent: float | None = Field(default=None, ge=0, le=100)
+    minTrustScore: int | None = Field(default=None, ge=0, le=100)
+    startsAt: str | None = None
     maxUses: int = Field(default=1, ge=1, le=100)
     expiresHours: int = Field(default=72, ge=1, le=720)
     items: list[BulkInviteItemIn] = Field(default_factory=list, max_length=500)
 
 
 class SettingsIn(BaseModel):
-    questionsPerSitting: int = Field(default=0, ge=0, le=200)
+    questionsPerSitting: int | None = Field(default=None, ge=0, le=200)
+    passScorePercent: float | None = Field(default=None, ge=0, le=100)
+    minTrustScore: int | None = Field(default=None, ge=0, le=100)
+
+
+class EmailSettingsIn(BaseModel):
+    smtpHost: str | None = None
+    smtpPort: int = Field(default=587, ge=1, le=65535)
+    smtpUser: str | None = None
+    smtpPassword: str | None = None
+    smtpFrom: str | None = None
+    smtpUseTls: bool = True
+
+
+class SendInviteEmailsIn(BaseModel):
+    codes: list[str] = Field(min_length=1, max_length=500)
+    recipients: dict[str, str] = Field(default_factory=dict)
+    subject: str | None = Field(default=None, max_length=160)
+    note: str | None = Field(default=None, max_length=800)
 
 
 class ReleaseQuestionsIn(BaseModel):
@@ -214,6 +243,12 @@ class AttemptOut(BaseModel):
     answeredCount: int = 0
     wrongCount: int = 0
     writtenCount: int = 0
+    overallPercent: float | None = None
+    passScorePercent: float = 60.0
+    minTrustScore: int = 70
+    verdict: str = "in_progress"
+    verdictLabel: str = "Live now"
+    cohortPercentile: float | None = None
     flagCount: int
     openFlagCount: int
     leftCount: int

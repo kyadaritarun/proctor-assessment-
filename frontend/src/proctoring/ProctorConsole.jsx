@@ -1,8 +1,11 @@
 import { useEffect, useState } from "react";
 import { AnswerSheetView } from "../assessment/AnswerSheetView";
+import { formatPercentileRank, verdictBadgeMeta, writtenMaxPoints } from "../assessment/hiringVerdict";
+import { ScorecardModal } from "../assessment/ScorecardModal";
 import { DashboardLayout } from "../app/DashboardLayout";
 import { IdCheckQueue } from "../identity/IdCheckQueue";
 import {
+  downloadAttemptScorecardPdf,
   downloadCsv,
   fetchProctorMediaUrl,
   getAttempt,
@@ -120,6 +123,8 @@ export function ProctorConsole() {
   const [writtenDraft, setWrittenDraft] = useState({});
   const [gradeBusy, setGradeBusy] = useState(false);
   const [gradeFeedback, setGradeFeedback] = useState("");
+  const [scorecardOpen, setScorecardOpen] = useState(false);
+  const [pdfBusy, setPdfBusy] = useState(false);
 
   useEffect(() => {
     try {
@@ -258,7 +263,9 @@ export function ProctorConsole() {
       if (!hit) return false;
     }
     if (sessionFilter === "live") return attempt.status === "in_progress";
-    if (sessionFilter === "flagged") return attempt.openFlagCount > 0;
+    if (sessionFilter === "passed") return attempt.verdict === "passed";
+    if (sessionFilter === "failed") return attempt.verdict === "failed";
+    if (sessionFilter === "flagged") return attempt.verdict === "flagged" || attempt.openFlagCount > 0;
     if (sessionFilter === "high") return attempt.riskLevel === "high";
     return true;
   });
@@ -362,7 +369,8 @@ export function ProctorConsole() {
     try {
       const updated = await gradeAttempt(attempt.id, scores);
       syncAttemptRecord(updated);
-      setGradeFeedback(`Written grade saved (${updated.writtenScore ?? 0}/10).`);
+      const maxPts = writtenMaxPoints(updated) || writtenItems.length * 10 || 10;
+      setGradeFeedback(`Written grade saved (${updated.writtenScore ?? 0}/${maxPts}).`);
     } catch (err) {
       setGradeFeedback(err instanceof Error ? err.message : "Could not save grades.");
     } finally {
@@ -537,6 +545,8 @@ export function ProctorConsole() {
                     [
                       ["all", "All"],
                       ["live", "Live"],
+                      ["passed", "Shortlisted"],
+                      ["failed", "Failed"],
                       ["flagged", "Flagged"],
                       ["high", "High risk"],
                     ]
@@ -575,6 +585,7 @@ export function ProctorConsole() {
                 <tbody>
                   {filteredAttempts.map((attempt) => {
                     const st = statusMeta(attempt.status);
+                    const verdict = verdictBadgeMeta(attempt);
                     const sheet = attempt.answerSheet ?? [];
                     const wrongCount = attempt.wrongCount ?? sheet.filter((row) => row.result === "wrong").length;
                     const writtenCount = attempt.writtenCount ?? sheet.filter((row) => row.kind === "written").length;
@@ -610,7 +621,19 @@ export function ProctorConsole() {
                           </div>
                         </td>
                         <td className="border-b border-slate-100 px-3 py-3 align-middle">
-                          <span className={pillClass(st.tone)}>{st.label}</span>
+                          <div className="flex flex-col items-start gap-1">
+                            <span className={pillClass(attempt.status === "in_progress" ? st.tone : verdict.tone)}>
+                              {attempt.status === "in_progress" ? st.label : verdict.label}
+                            </span>
+                            {attempt.overallPercent !== null && attempt.overallPercent !== undefined ? (
+                              <span className="text-[11px] font-semibold text-slate-600">
+                                {attempt.overallPercent}%
+                                {attempt.cohortPercentile !== null && attempt.cohortPercentile !== undefined
+                                  ? ` · ${formatPercentileRank(attempt.cohortPercentile)}`
+                                  : ""}
+                              </span>
+                            ) : null}
+                          </div>
                         </td>
                         <td className="border-b border-slate-100 px-3 py-3 align-middle">
                           {attempt.correct !== null && attempt.choiceCount !== null ? (
@@ -656,7 +679,9 @@ export function ProctorConsole() {
                                 setPanelTab("grading");
                               }}
                             >
-                              <span className={pillClass("live")}>{attempt.writtenScore}/10</span>
+                              <span className={pillClass("live")}>
+                                {attempt.writtenScore}/{writtenMaxPoints(attempt) || Math.max(1, writtenCount) * 10}
+                              </span>
                             </button>
                           ) : writtenCount > 0 && attempt.status !== "in_progress" ? (
                             <button
@@ -750,6 +775,32 @@ export function ProctorConsole() {
                     <span>Events: <strong>{selected.eventCount}</strong></span>
                   </div>
                 </div>
+
+                {selected.status !== "in_progress" ? (
+                  <div className="grid gap-1.5 rounded-lg border border-slate-200 bg-slate-50/80 px-3.5 py-2.5 text-xs">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-semibold text-slate-700">Hiring Verdict</span>
+                      <span className={pillClass(verdictBadgeMeta(selected).tone)}>
+                        {verdictBadgeMeta(selected).label}
+                      </span>
+                    </div>
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-slate-600">
+                      <span>
+                        Overall:{" "}
+                        <strong className="text-[#0e2744]">
+                          {selected.overallPercent !== null && selected.overallPercent !== undefined
+                            ? `${selected.overallPercent}%`
+                            : "—"}
+                        </strong>{" "}
+                        (cutoff &ge; {selected.passScorePercent ?? 60}%, min trust {selected.minTrustScore ?? 70}%)
+                      </span>
+                      <span>
+                        Cohort:{" "}
+                        <strong className="text-[#0e2744]">{formatPercentileRank(selected.cohortPercentile)}</strong>
+                      </span>
+                    </div>
+                  </div>
+                ) : null}
 
                 {selected.terminatedReason ? (
                   <p className={UI.errorBox}>Terminated: {selected.terminatedReason}</p>
@@ -1199,6 +1250,26 @@ export function ProctorConsole() {
                   <button
                     type="button"
                     className={UI.btnSecondary}
+                    onClick={() => setScorecardOpen(true)}
+                  >
+                    Executive Scorecard
+                  </button>
+                  <button
+                    type="button"
+                    className={UI.btnSecondary}
+                    disabled={pdfBusy}
+                    onClick={() => {
+                      setPdfBusy(true);
+                      void downloadAttemptScorecardPdf(selected.id)
+                        .catch((err) => setError(err instanceof Error ? err.message : "Could not export PDF scorecard."))
+                        .finally(() => setPdfBusy(false));
+                    }}
+                  >
+                    {pdfBusy ? "Building PDF..." : "Download PDF"}
+                  </button>
+                  <button
+                    type="button"
+                    className={UI.btnSecondary}
                     onClick={() => setPanelTab("answers")}
                   >
                     Checked answer sheet →
@@ -1338,7 +1409,7 @@ export function ProctorConsole() {
                         Total score:{" "}
                         <strong>
                           {selected.writtenScore !== null && selected.writtenScore !== undefined
-                            ? `${selected.writtenScore}/10`
+                            ? `${selected.writtenScore}/${writtenMaxPoints(selected) || writtenItems.length * 10 || 10}`
                             : "Pending"}
                         </strong>
                       </span>
@@ -1427,6 +1498,11 @@ export function ProctorConsole() {
           }}
         />
       )}
+      <ScorecardModal
+        attempt={scorecardOpen ? selected : null}
+        onClose={() => setScorecardOpen(false)}
+        onOpenGrading={() => setPanelTab("grading")}
+      />
     </DashboardLayout>
   );
 }

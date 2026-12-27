@@ -1,5 +1,12 @@
 import { describe, expect, it } from "vitest";
-import { BULK_INVITE_CSV_TEMPLATE, invitesToCsv, parseBulkInviteInput, resolveInviteShareUrl } from "../../src/room-and-invites/bulkInvites";
+import {
+  BULK_INVITE_CSV_TEMPLATE,
+  buildInviteIcs,
+  buildMailtoInviteUrl,
+  invitesToCsv,
+  parseBulkInviteInput,
+  resolveInviteShareUrl,
+} from "../../src/room-and-invites/bulkInvites";
 
 describe("bulkInvites CSV helpers", () => {
   it("parses the CSV template with per-row skill and question count overrides", () => {
@@ -70,5 +77,52 @@ describe("bulkInvites CSV helpers", () => {
     expect(csv).toContain("\"'=HYPERLINK");
     expect(csv).toContain("https://assessment.adthentic.ai/?invite=INV1.abc.def");
     expect(csv).toContain('"Rohan, K"');
+  });
+
+  it("parses email, scheduled start, and pass/trust cutoffs cleanly", () => {
+    const raw = [
+      "candidate_name,email,skill,pass_score_percent,min_trust_score,starts_at",
+      "Maya Lin,maya@example.com,Node,72.5,80,2026-12-30T10:00:00Z",
+    ].join("\n");
+    const res = parseBulkInviteInput(raw);
+    expect(res.errors).toEqual([]);
+    expect(res.items).toEqual([
+      {
+        candidateName: "Maya Lin",
+        candidateEmail: "maya@example.com",
+        skill: "Node",
+        passScorePercent: 72.5,
+        minTrustScore: 80,
+        startsAt: "2026-12-30T10:00:00.000Z",
+      },
+    ]);
+
+    const bad = parseBulkInviteInput("candidate_name,email,pass_score_percent\nSam,not-an-email,150");
+    expect(bad.errors.length).toBe(2);
+  });
+
+  it("builds valid RFC-5545 .ics calendar invites and mailto URLs", () => {
+    const inv = {
+      code: "PA-9999-AAAA-BBBB",
+      inviteUrl: "https://assessment.adthentic.ai/?invite=tok",
+      candidateName: "Maya Lin",
+      candidateEmail: "maya@example.com",
+      skill: "React",
+      profileId: "senior",
+      startsAt: "2026-12-30T10:00:00Z",
+      expiresAt: "2026-12-31T10:00:00Z",
+    };
+    const ics = buildInviteIcs(inv);
+    expect(ics).toContain("BEGIN:VCALENDAR");
+    expect(ics).toContain("BEGIN:VEVENT");
+    expect(ics).toContain("UID:PA-9999-AAAA-BBBB@proctor-assessment");
+    expect(ics).toContain("DTSTART:20261230T100000Z");
+    expect(ics).toContain("DTEND:20261230T103500Z");
+    expect(ics).toContain("ATTENDEE;CN=Maya Lin;RSVP=TRUE:mailto:maya@example.com");
+
+    const mailto = buildMailtoInviteUrl(inv, "", "Assessment Slot", "Join 5 min early.");
+    expect(mailto).toContain("mailto:maya%40example.com");
+    expect(mailto).toContain("Assessment%20Slot");
+    expect(mailto).toContain("PA-9999-AAAA-BBBB");
   });
 });

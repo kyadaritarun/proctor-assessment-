@@ -1252,6 +1252,9 @@
   .no-print {
     display: none !important;
   }
+  body:has(> .scorecard-modal-backdrop) > #root {
+    display: none !important;
+  }
   .sheet,
   .sheet.wide-sheet {
     width: 100% !important;

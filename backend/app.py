@@ -12,7 +12,7 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from core import config, database
 from routes import admin_reports, attempts, auth, id_checks, invites, questions, room_sessions, skills
-from services import ai_agent, attempt_service
+from services import ai_agent, attempt_service, invite_delivery
 
 
 @asynccontextmanager
@@ -145,6 +145,7 @@ _EXPORT_OWNERS: dict[str, types.ModuleType] = {
     "RATE_LIMITER": auth,
     "_login_attempts": auth,
     "AI_HTTP_POST": skills,
+    "SMTP_TRANSPORT": invite_delivery,
     "_active_ai_threads": skills,
     "compute_trust_score": attempt_service,
     "remaining_ms": attempt_service,

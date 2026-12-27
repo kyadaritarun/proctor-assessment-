@@ -11,40 +11,54 @@ from fastapi.responses import Response
 from core import database
 from core.schemas import AdminCandidate, AdminSummary, SettingsIn
 from routes import auth, questions
-from services import attempt_service
+from services import attempt_service, hiring_service
 
 router = APIRouter()
 
 
 @router.get("/api/admin/settings")
-def get_admin_settings(authorization: str | None = Header(default=None)) -> dict[str, int]:
+def get_admin_settings(authorization: str | None = Header(default=None)) -> dict[str, object]:
     auth.require_staff(authorization)
     with database.open_db() as conn:
         per_sitting = questions.get_questions_per_sitting(conn)
-    return {"questionsPerSitting": per_sitting}
+        pass_pct, min_trust = hiring_service.get_cutoff_settings(conn)
+    return {
+        "questionsPerSitting": per_sitting,
+        "passScorePercent": pass_pct,
+        "minTrustScore": min_trust,
+    }
 
 
 @router.put("/api/admin/settings")
-def update_admin_settings(body: SettingsIn, authorization: str | None = Header(default=None)) -> dict[str, int]:
+def update_admin_settings(body: SettingsIn, authorization: str | None = Header(default=None)) -> dict[str, object]:
     role = auth.require_staff(authorization)
     with database.open_db() as conn:
-        conn.execute(
-            """
-            INSERT INTO settings (key, value)
-            VALUES ('questions_per_sitting', ?)
-            ON CONFLICT (key) DO UPDATE SET value = excluded.value
-            """,
-            (str(body.questionsPerSitting),),
+        if body.questionsPerSitting is not None:
+            conn.execute(
+                """
+                INSERT INTO settings (key, value)
+                VALUES ('questions_per_sitting', ?)
+                ON CONFLICT (key) DO UPDATE SET value = excluded.value
+                """,
+                (str(body.questionsPerSitting),),
+            )
+        next_pass, next_trust = hiring_service.upsert_cutoff_settings(
+            conn, body.passScorePercent, body.minTrustScore
         )
+        per_sitting = questions.get_questions_per_sitting(conn)
         database.record_audit(
             conn,
             role,
             "settings_updated",
-            "questions_per_sitting",
-            f"Set questions per student sitting to {body.questionsPerSitting} (0 = all unused).",
+            "hiring_settings",
+            f"questionsPerSitting={per_sitting}, passScorePercent={next_pass}%, minTrustScore={next_trust}%.",
         )
         conn.commit()
-    return {"questionsPerSitting": body.questionsPerSitting}
+    return {
+        "questionsPerSitting": per_sitting,
+        "passScorePercent": next_pass,
+        "minTrustScore": next_trust,
+    }
 
 
 @router.get("/api/admin/summary", response_model=AdminSummary)
@@ -131,7 +145,12 @@ def export_results(authorization: str | None = Header(default=None)) -> Response
                 attempt.correct if attempt.correct is not None else "",
                 attempt.choiceCount if attempt.choiceCount is not None else "",
                 attempt.writtenScore if attempt.writtenScore is not None else "",
+                attempt.overallPercent if attempt.overallPercent is not None else "",
+                attempt.passScorePercent,
                 attempt.trustScore,
+                attempt.minTrustScore,
+                attempt.verdictLabel,
+                attempt.cohortPercentile if attempt.cohortPercentile is not None else "",
                 attempt.riskLevel,
             ]
             for attempt in summaries
@@ -140,7 +159,25 @@ def export_results(authorization: str | None = Header(default=None)) -> Response
         conn.commit()
     return csv_response(
         "results.csv",
-        ["Attempt", "Candidate", "Exam", "Profile", "Status", "Started", "Closed", "Correct", "Choices", "WrittenScore", "TrustScore", "Risk"],
+        [
+            "Attempt",
+            "Candidate",
+            "Exam",
+            "Profile",
+            "Status",
+            "Started",
+            "Closed",
+            "Correct",
+            "Choices",
+            "WrittenScore",
+            "OverallPercent",
+            "PassCutoff",
+            "TrustScore",
+            "MinTrust",
+            "Verdict",
+            "CohortPercentile",
+            "Risk",
+        ],
         export_rows,
     )
 

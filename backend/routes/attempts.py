@@ -11,12 +11,12 @@ from pathlib import Path
 
 from fastapi import APIRouter, Header, HTTPException, Request
 from fastapi.concurrency import run_in_threadpool
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, Response
 
 from core import config, database, security
 from core.schemas import AnswersIn, AttemptIn, AttemptOut, CommandIn, EventIn, GradeIn, LiveIn, OnboardingAttestIn, QuestionOut, ReviewIn
 from routes import auth, id_checks, invites, questions, skills
-from services import attempt_service
+from services import attempt_service, hiring_service, pdf_scorecard
 
 router = APIRouter()
 
@@ -100,6 +100,9 @@ def create_attempt(
     candidate_name = body.candidateName.strip()
     ua_hash = security.fingerprint_user_agent(request)
     with database.open_db() as conn:
+        default_pass_pct, default_min_trust = hiring_service.get_cutoff_settings(conn)
+        pass_cutoff = default_pass_pct
+        trust_cutoff = default_min_trust
         if invite_code:
             invite = invites.validate_invite_row(conn.execute("SELECT * FROM invites WHERE code = ?", (invite_code,)).fetchone())
             profile_id = invite["profile_id"]
@@ -109,6 +112,10 @@ def create_attempt(
                 limit_count = int(invite["question_count"])
             if invite["candidate_name"]:
                 candidate_name = invite["candidate_name"]
+            if "pass_score_percent" in invite.keys() and invite["pass_score_percent"] is not None:
+                pass_cutoff = float(invite["pass_score_percent"])
+            if "min_trust_score" in invite.keys() and invite["min_trust_score"] is not None:
+                trust_cutoff = int(invite["min_trust_score"])
         if profile_id not in config.PROFILES:
             raise HTTPException(status_code=400, detail="Unknown security level")
         if (config.REQUIRE_INVITE or invite_code) and (profile_id == "practice" or body.profileId == "practice"):
@@ -163,9 +170,10 @@ def create_attempt(
             INSERT INTO attempts (
               id, candidate_name, profile_id, skill, exam_title, duration_ms,
               status, started_at, candidate_token, invite_code, question_order_json, last_heartbeat_at,
-              id_check_id, room_session_id, live_room_shot, live_at, candidate_ua_hash
+              id_check_id, room_session_id, live_room_shot, live_at, candidate_ua_hash,
+              pass_score_percent, min_trust_score
             )
-            VALUES (?, ?, ?, ?, ?, ?, 'in_progress', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, 'in_progress', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 attempt_id,
@@ -184,6 +192,8 @@ def create_attempt(
                 initial_room_shot,
                 initial_live_at,
                 ua_hash,
+                pass_cutoff,
+                trust_cutoff,
             ),
         )
         if body.roomSessionId:
@@ -195,6 +205,24 @@ def create_attempt(
         attempt = attempt_service.load_attempt(conn, attempt_id, include_token=True)
     skills._maybe_replenish_skill(skill_val)
     return attempt
+
+
+@router.get("/api/attempts/{attempt_id}/scorecard.pdf")
+def get_attempt_scorecard_pdf(
+    attempt_id: str,
+    authorization: str | None = Header(default=None),
+) -> Response:
+    role = auth.require_proctor(authorization)
+    with database.open_db() as conn:
+        attempt = attempt_service.load_attempt(conn, attempt_id, include_shot=True, include_results=True)
+        pdf_bytes = pdf_scorecard.build_scorecard_pdf(attempt)
+        database.record_audit(conn, role, "scorecard_exported", attempt_id, f"Exported PDF scorecard ({attempt.verdictLabel}).")
+        conn.commit()
+    return Response(
+        content=pdf_bytes,
+        media_type="application/pdf",
+        headers={"Content-Disposition": f'attachment; filename="{attempt_id}-scorecard.pdf"'},
+    )
 
 
 @router.get("/api/attempts/{attempt_id}/questions", response_model=list[QuestionOut])

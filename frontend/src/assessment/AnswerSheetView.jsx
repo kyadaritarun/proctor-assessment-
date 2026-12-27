@@ -1,5 +1,7 @@
 import { useMemo, useState } from "react";
+import { downloadAttemptScorecardPdf } from "../app/api";
 import { formatAnswerSheetCsv, summarizeAnswerSheet } from "./answerSheet";
+import { formatPercentileRank, verdictBadgeMeta, writtenMaxPoints } from "./hiringVerdict";
 import { pillClass, UI } from "../app/ui";
 
 function resultBadge(item) {
@@ -36,8 +38,24 @@ export function AnswerSheetView({
   onOpenGrading,
 }) {
   const [filter, setFilter] = useState("all");
+  const [pdfBusy, setPdfBusy] = useState(false);
+  const [pdfError, setPdfError] = useState("");
   const sheet = attempt.answerSheet ?? [];
   const summary = useMemo(() => summarizeAnswerSheet(sheet), [sheet]);
+  const verdict = verdictBadgeMeta(attempt);
+  const writtenMax = writtenMaxPoints(attempt);
+
+  async function handleDownloadPdf() {
+    setPdfBusy(true);
+    setPdfError("");
+    try {
+      await downloadAttemptScorecardPdf(attempt.id);
+    } catch (err) {
+      setPdfError(err instanceof Error ? err.message : "Could not export scorecard PDF.");
+    } finally {
+      setPdfBusy(false);
+    }
+  }
 
   const visibleRows = useMemo(() => {
     if (filter === "all") return sheet;
@@ -61,6 +79,14 @@ export function AnswerSheetView({
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2 print:hidden">
+          <button
+            type="button"
+            className={UI.btnSecondary}
+            disabled={pdfBusy}
+            onClick={() => void handleDownloadPdf()}
+          >
+            {pdfBusy ? "Building PDF..." : "Download PDF Scorecard"}
+          </button>
           <button type="button" className={UI.btnSecondary} onClick={() => downloadAnswerSheetCsv(attempt)}>
             Download Answer Sheet (.csv)
           </button>
@@ -69,9 +95,19 @@ export function AnswerSheetView({
           </button>
         </div>
       </header>
+      {pdfError ? <div className="px-5 pt-3 print:hidden"><p className={UI.errorBox}>{pdfError}</p></div> : null}
 
       <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 bg-slate-50/60 px-5 py-3">
         <div className="flex flex-wrap gap-2">
+          <span className={pillClass(verdict.tone)}>
+            {verdict.label}
+            {attempt.overallPercent !== null && attempt.overallPercent !== undefined ? ` · ${attempt.overallPercent}%` : ""}
+          </span>
+          {attempt.cohortPercentile !== null && attempt.cohortPercentile !== undefined ? (
+            <span className={pillClass("neutral")}>
+              Cohort: <strong>{formatPercentileRank(attempt.cohortPercentile)}</strong>
+            </span>
+          ) : null}
           <span className={pillClass("live")}>
             Correct: <strong>{summary.correctCount}</strong>
           </span>
@@ -96,7 +132,7 @@ export function AnswerSheetView({
               Written:{" "}
               <strong>
                 {attempt.writtenScore !== null && attempt.writtenScore !== undefined
-                  ? `${attempt.writtenScore}/10`
+                  ? `${attempt.writtenScore}/${writtenMax || 10}`
                   : `${summary.writtenCount} item(s)`}
               </strong>
             </span>
