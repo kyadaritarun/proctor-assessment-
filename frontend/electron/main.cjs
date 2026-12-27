@@ -2,7 +2,7 @@ const fs = require("node:fs");
 const http = require("node:http");
 const path = require("node:path");
 const { app, BrowserWindow, clipboard, desktopCapturer, ipcMain, Menu, screen, session } = require("electron");
-const { proxyApiRequest } = require("./apiProxy.cjs");
+const { isAllowedAppPermission, proxyApiRequest } = require("./apiProxy.cjs");
 const { checkVirtualEnvironment, closeProhibitedApps, scanProhibitedApps } = require("./processGuard.cjs");
 
 function loadEnvFiles() {
@@ -165,13 +165,13 @@ async function createWindow() {
   }
   const allowedOrigin = new URL(appUrl).origin;
 
-  session.defaultSession.setPermissionCheckHandler((_webContents, permission, requestingOrigin) => {
-    if (!requestingOrigin.startsWith(allowedOrigin)) return false;
-    return permission === "media" || permission === "fullscreen" || permission === "notifications";
+  session.defaultSession.setPermissionCheckHandler((webContents, permission, requestingOrigin) => {
+    const rawOrigin = requestingOrigin || (webContents && typeof webContents.getURL === "function" ? webContents.getURL() : "");
+    return isAllowedAppPermission(permission, rawOrigin, allowedOrigin);
   });
-  session.defaultSession.setPermissionRequestHandler((_webContents, permission, callback, details) => {
-    const origin = details.requestingUrl ? new URL(details.requestingUrl).origin : "";
-    callback(origin === allowedOrigin && (permission === "media" || permission === "fullscreen"));
+  session.defaultSession.setPermissionRequestHandler((webContents, permission, callback, details) => {
+    const rawUrl = (details && details.requestingUrl) || (webContents && typeof webContents.getURL === "function" ? webContents.getURL() : "");
+    callback(isAllowedAppPermission(permission, rawUrl, allowedOrigin));
   });
   if (typeof session.defaultSession.setDisplayMediaRequestHandler === "function") {
     session.defaultSession.setDisplayMediaRequestHandler(async (_request, callback) => {
@@ -184,7 +184,7 @@ async function createWindow() {
       } catch {
         // Deny cleanly if no screen source is accessible.
       }
-      callback({});
+      callback({ video: null });
     });
   }
 

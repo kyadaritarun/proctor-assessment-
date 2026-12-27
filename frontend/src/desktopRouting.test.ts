@@ -115,4 +115,14 @@ describe("Website and desktop .exe routing", () => {
       upstream.close();
     }
   });
+
+  it("allows display-capture, media, clipboard, and fullscreen permissions only for app origin", () => {
+    const allowed = "http://127.0.0.1:54321";
+    expect(apiProxy.isAllowedAppPermission("display-capture", `${allowed}/#/room`, allowed)).toBe(true);
+    expect(apiProxy.isAllowedAppPermission("media", allowed, allowed)).toBe(true);
+    expect(apiProxy.isAllowedAppPermission("clipboard-sanitized-write", allowed, allowed)).toBe(true);
+    expect(apiProxy.isAllowedAppPermission("window-management", allowed, allowed)).toBe(true);
+    expect(apiProxy.isAllowedAppPermission("display-capture", "https://evil.example", allowed)).toBe(false);
+    expect(apiProxy.isAllowedAppPermission("geolocation", allowed, allowed)).toBe(false);
+  });
 });

@@ -1,3 +1,5 @@
+import { desktopBridge } from "./desktop";
+
 export function snapVideo(video: HTMLVideoElement | null, width = 320, height = 240): string | undefined {
   if (!video || video.readyState < 2 || video.videoWidth === 0) return undefined;
   const canvas = document.createElement("canvas");
@@ -63,11 +65,20 @@ export async function openScreen(): Promise<MediaStream> {
   }
   const track = stream.getVideoTracks()[0];
   const settings = track?.getSettings() ?? {};
-  const screenSize = {
-    width: window.screen.width * (window.devicePixelRatio || 1),
-    height: window.screen.height * (window.devicePixelRatio || 1),
+  const logicalScreen = {
+    width: window.screen.width,
+    height: window.screen.height,
   };
-  if (!track || !isEntireScreenShare(settings, screenSize)) {
+  const screenSize = {
+    width: logicalScreen.width * (window.devicePixelRatio || 1),
+    height: logicalScreen.height * (window.devicePixelRatio || 1),
+  };
+  const desktopMonitorOk =
+    Boolean(desktopBridge()) &&
+    settings.displaySurface !== "window" &&
+    settings.displaySurface !== "browser" &&
+    isEntireScreenShare(settings, logicalScreen);
+  if (!track || (!desktopMonitorOk && !isEntireScreenShare(settings, screenSize))) {
     stream.getTracks().forEach((item) => item.stop());
     throw new Error(ENTIRE_SCREEN_MESSAGE);
   }

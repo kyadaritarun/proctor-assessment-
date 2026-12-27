@@ -45,7 +45,30 @@ function proxyApiRequest(req, res, apiBase, options = {}) {
   req.pipe(upstream);
 }
 
+const ALLOWED_DESKTOP_PERMISSIONS = new Set([
+  "media",
+  "display-capture",
+  "fullscreen",
+  "notifications",
+  "clipboard-sanitized-write",
+  "clipboard-read",
+  "window-management",
+]);
+
+function isAllowedAppPermission(permission, rawOrigin, allowedOrigin) {
+  if (!rawOrigin || !allowedOrigin || !ALLOWED_DESKTOP_PERMISSIONS.has(permission)) {
+    return false;
+  }
+  try {
+    return new URL(rawOrigin).origin === allowedOrigin;
+  } catch {
+    return false;
+  }
+}
+
 module.exports = {
+  ALLOWED_DESKTOP_PERMISSIONS,
+  isAllowedAppPermission,
   proxyApiRequest,
   signDesktopHeaders,
 };
