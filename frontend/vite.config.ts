@@ -27,6 +27,6 @@ export default defineConfig(({ mode }) => {
       port,
       allowedHosts,
     },
-    test: { environment: "node" },
+    test: { environment: "node", include: ["tests/**/*.test.jsx"] },
   };
 });

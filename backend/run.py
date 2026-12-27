@@ -60,7 +60,16 @@ def main(argv: list[str] | None = None) -> int:
     env_label = ".env" if mode == "local" else f".env.{env_values.get('PROCTOR_ENV', mode)}"
     cmd = [sys.executable, "-m", "uvicorn", "app:app", "--host", host, "--port", port, *extra_uvicorn]
     print(f"[run.py] Starting backend ({env_label}) on {host}:{port}")
-    return subprocess.call(cmd, cwd=str(BASE_DIR), env=proc_env)
+    proc = subprocess.Popen(cmd, cwd=str(BASE_DIR), env=proc_env)
+    try:
+        return proc.wait()
+    except KeyboardInterrupt:
+        try:
+            proc.wait(timeout=5)
+        except Exception:
+            proc.terminate()
+        print("\n[run.py] Backend stopped.")
+        return 0
 
 
 if __name__ == "__main__":
